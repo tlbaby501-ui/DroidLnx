@@ -1,5 +1,10 @@
 name: Build APK
-on: workflow_dispatch
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -8,13 +13,24 @@ jobs:
       - uses: actions/setup-java@v4
         with: { distribution: temurin, java-version: 17 }
       - uses: subosito/flutter-action@v2
-        with: { channel: stable }
+        with: { channel: stable, flutter-version: 3.38.4 }
       - name: Apply fix
         run: git apply openssl-fix.patch
       - name: Build
         working-directory: app
-        run: flutter pub get && flutter build apk --release --target-platform android-arm64
-      - uses: actions/upload-artifact@v4
-        with:
-          name: droiddesk-apk
-          path: app/build/app/outputs/flutter-apk/app-release.apk 
+        env:
+          KS: ${{ secrets.KEYSTORE_BASE64 }}
+          DROIDDESK_KEYSTORE_PASSWORD: ${{ secrets.DROIDDESK_KEYSTORE_PASSWORD }}
+          DROIDDESK_KEY_PASSWORD: ${{ secrets.DROIDDESK_KEYSTORE_PASSWORD }}
+          DROIDDESK_KEY_ALIAS: droidlnx
+        run: |
+          if [ -n "$KS" ]; then
+            echo "$KS" | base64 -d > "$RUNNER_TEMP/k.p12"
+            export DROIDDESK_KEYSTORE="$RUNNER_TEMP/k.p12"
+          fi
+          flutter pub get
+          flutter build apk --release --target-platform android-arm64 --build-number=$((100 + GITHUB_RUN_NUMBER))
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "build-${{ github.run_number }}" app/build/app/outputs/flutter-apk/app-release.apk --repo "${{ github.repository }}" --target "${{ github.sha }}" --title "DroidLnx build ${{ github.run_number }}"
