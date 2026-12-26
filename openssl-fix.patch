@@ -1,0 +1,49 @@
+diff --git a/app/android/app/src/main/kotlin/com/orailnoor/droiddesk/runtime/LinuxRuntime.kt b/app/android/app/src/main/kotlin/com/orailnoor/droiddesk/runtime/LinuxRuntime.kt
+index dd22d99..fe0407a 100644
+--- a/app/android/app/src/main/kotlin/com/orailnoor/droiddesk/runtime/LinuxRuntime.kt
++++ b/app/android/app/src/main/kotlin/com/orailnoor/droiddesk/runtime/LinuxRuntime.kt
+@@ -398,6 +398,7 @@ class LinuxRuntime(private val context: Context) {
+                 Acquire::http::Timeout "30";
+                 Acquire::https::Timeout "30";
+                 DPkg::Lock::Timeout "60";
++                DPkg::Options { "--force-confdef"; "--force-confold"; };
+                 """.trimIndent()
+             )
+             Log.i(TAG, "Created apt config override at ${confFile.absolutePath}")
+@@ -1259,7 +1260,8 @@ class LinuxRuntime(private val context: Context) {
+         // pass succeeds and all requested packages are present.
+         Log.i(TAG, "Running: $cmd")
+         val boundedCommand = if (cmd.startsWith("dpkg --configure")) {
+-            "timeout --signal=TERM --kill-after=5s 90s $cmd"
++            "timeout --signal=TERM --kill-after=5s 90s " +
++                cmd.replaceFirst("dpkg ", "dpkg --force-confdef --force-confold ")
+         } else {
+             cmd
+         }
+@@ -1270,7 +1272,7 @@ class LinuxRuntime(private val context: Context) {
+             installOutput
+         } else {
+             executeCommand(
+-                "timeout --signal=TERM --kill-after=5s 90s dpkg --configure -a",
++                "timeout --signal=TERM --kill-after=5s 90s dpkg --force-confdef --force-confold --configure -a",
+             )
+         }
+         if (configureOutput.startsWith("Error:")) {
+@@ -1344,7 +1346,7 @@ class LinuxRuntime(private val context: Context) {
+             if (packageOperationCancelled) return false
+             patchShebangs(force = true)
+             val configureOutput = executeCommand(
+-                "timeout --signal=TERM --kill-after=5s 90s dpkg --configure -a",
++                "timeout --signal=TERM --kill-after=5s 90s dpkg --force-confdef --force-confold --configure -a",
+             )
+             val installed = packages.all(::isDpkgPackageInstalled)
+             return installed && !configureOutput.startsWith("Error:") &&
+@@ -1748,7 +1750,7 @@ class LinuxRuntime(private val context: Context) {
+         if (packageOperationCancelled) return cancelled(onProgress)
+         onProgress(0.88, "Finishing up...")
+         patchShebangs(force = true)
+-        executeCommand("timeout --signal=TERM --kill-after=5s 90s dpkg --configure -a")
++        executeCommand("timeout --signal=TERM --kill-after=5s 90s dpkg --force-confdef --force-confold --configure -a")
+         refreshDesktopMenus()
+         val remaining = getUpgradablePackages(refresh = false).size
+         val ok = !output.startsWith("Error:") && remaining < packages.size
