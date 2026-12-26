@@ -1,16 +1,35 @@
+diff --git a/app/android/app/src/main/kotlin/com/orailnoor/droiddesk/MainActivity.kt b/app/android/app/src/main/kotlin/com/orailnoor/droiddesk/MainActivity.kt
+index 1259b87..a18e83a 100644
+--- a/app/android/app/src/main/kotlin/com/orailnoor/droiddesk/MainActivity.kt
++++ b/app/android/app/src/main/kotlin/com/orailnoor/droiddesk/MainActivity.kt
+@@ -275,6 +275,22 @@ class MainActivity : FlutterActivity() {
+ 
+     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+         super.configureFlutterEngine(flutterEngine)
++        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "droiddesk/ui")
++            .setMethodCallHandler { call, result ->
++                val ui = getSharedPreferences("droiddesk_ui", MODE_PRIVATE)
++                when (call.method) {
++                    "get" -> result.success(ui.all)
++                    "set" -> {
++                        ui.edit().putInt(call.argument<String>("key")!!, call.argument<Int>("value")!!).apply()
++                        result.success(null)
++                    }
++                    "reset" -> {
++                        ui.edit().clear().apply()
++                        result.success(null)
++                    }
++                    else -> result.notImplemented()
++                }
++            }
+ 
+         flutterEngine
+             .platformViewsController
 diff --git a/app/android/app/src/main/kotlin/com/orailnoor/droiddesk/runtime/LinuxRuntime.kt b/app/android/app/src/main/kotlin/com/orailnoor/droiddesk/runtime/LinuxRuntime.kt
-index dd22d99..323fb41 100644
+index dd22d99..3c7df59 100644
 --- a/app/android/app/src/main/kotlin/com/orailnoor/droiddesk/runtime/LinuxRuntime.kt
 +++ b/app/android/app/src/main/kotlin/com/orailnoor/droiddesk/runtime/LinuxRuntime.kt
-@@ -149,6 +149,7 @@ class LinuxRuntime(private val context: Context) {
-         "nodejs" to (File(binDir, "node").exists() && File(binDir, "npm").exists()),
-         "imagemagick" to (File(binDir, "magick").exists() || File(binDir, "convert").exists()),
-         "proot_debian" to isMinimalDebianInstalled(),
-+        "debian_ru" to File(prefixDir, "var/droiddesk/installed").exists(),
-     )
- 
-     private fun isMinimalDebianInstalled(): Boolean {
-@@ -398,6 +399,7 @@ class LinuxRuntime(private val context: Context) {
+@@ -398,6 +398,7 @@ class LinuxRuntime(private val context: Context) {
                  Acquire::http::Timeout "30";
                  Acquire::https::Timeout "30";
                  DPkg::Lock::Timeout "60";
@@ -18,7 +37,17 @@ index dd22d99..323fb41 100644
                  """.trimIndent()
              )
              Log.i(TAG, "Created apt config override at ${confFile.absolutePath}")
-@@ -1259,7 +1261,8 @@ class LinuxRuntime(private val context: Context) {
+@@ -1064,6 +1065,9 @@ class LinuxRuntime(private val context: Context) {
+     private fun getTermuxEnv(): Map<String, String> {
+         val env = mutableMapOf<String, String>()
+ 
++        // Ask applications for Russian text. LANG stays untouched: Bionic has no ru_RU locale.
++        env["LANGUAGE"] = "ru:en"
++
+         env["ANDROID_DATA"] = System.getenv("ANDROID_DATA") ?: "/data"
+         env["ANDROID_ROOT"] = System.getenv("ANDROID_ROOT") ?: "/system"
+         env["EXTERNAL_STORAGE"] = System.getenv("EXTERNAL_STORAGE") ?: "/sdcard"
+@@ -1259,7 +1263,8 @@ class LinuxRuntime(private val context: Context) {
          // pass succeeds and all requested packages are present.
          Log.i(TAG, "Running: $cmd")
          val boundedCommand = if (cmd.startsWith("dpkg --configure")) {
@@ -28,7 +57,7 @@ index dd22d99..323fb41 100644
          } else {
              cmd
          }
-@@ -1270,7 +1273,7 @@ class LinuxRuntime(private val context: Context) {
+@@ -1270,7 +1275,7 @@ class LinuxRuntime(private val context: Context) {
              installOutput
          } else {
              executeCommand(
@@ -37,7 +66,7 @@ index dd22d99..323fb41 100644
              )
          }
          if (configureOutput.startsWith("Error:")) {
-@@ -1344,7 +1347,7 @@ class LinuxRuntime(private val context: Context) {
+@@ -1344,7 +1349,7 @@ class LinuxRuntime(private val context: Context) {
              if (packageOperationCancelled) return false
              patchShebangs(force = true)
              val configureOutput = executeCommand(
@@ -46,83 +75,57 @@ index dd22d99..323fb41 100644
              )
              val installed = packages.all(::isDpkgPackageInstalled)
              return installed && !configureOutput.startsWith("Error:") &&
-@@ -1537,6 +1540,67 @@ class LinuxRuntime(private val context: Context) {
+@@ -1537,6 +1542,49 @@ class LinuxRuntime(private val context: Context) {
          return true
      }
  
-+    /** Full Debian XFCE with a Russian locale, running under PRoot on the embedded X server. */
-+    private fun installDebianRu(onProgress: ((Double, String) -> Unit)?): Boolean {
-+        if (!isMinimalDebianInstalled() && !installMinimalDebian(onProgress)) return false
-+        val dir = File(prefixDir, "var/droiddesk").apply { mkdirs() }
-+        val bash = File(binDir, "bash").absolutePath
-+        val login = """
-+            export TMPDIR="${tmpDir.absolutePath}"
-+            mkdir -p "${tmpDir.absolutePath}/proot"
-+            export PROOT_TMP_DIR="${tmpDir.absolutePath}/proot"
-+            export PROOT_LOADER="${File(prefixDir, "libexec/proot/loader").absolutePath}"
-+            export PROOT_LOADER_32="${File(prefixDir, "libexec/proot/loader32").absolutePath}"
-+            exec "${File(binDir, "proot-distro").absolutePath}" login debian \
-+                --bind "${tmpDir.absolutePath}:/tmp" --bind "${dir.absolutePath}:/mnt/droiddesk" --
-+        """.trimIndent()
++    /** Sizes XFCE like standard Android; rewritten only when the screen settings change. */
++    private fun applyAndroidSizing() {
++        val ui = context.getSharedPreferences("droiddesk_ui", Context.MODE_PRIVATE)
++        val res = context.resources
++        val mode = ui.getInt("mode", 0)
++        val tablet = mode == 2 || (mode == 0 && res.configuration.smallestScreenWidthDp >= 600)
++        val text = ui.getInt("text", 100)
++        val icons = ui.getInt("icons", 100)
++        val panel = ui.getInt("panel", 100)
++        val dp = res.displayMetrics.density * 100f / ui.getInt("resolution", 150)
++        val dpi = (84 * dp * res.configuration.fontScale * text / 100).toInt().coerceIn(80, 320)
++        val desktopIcon = (48 * dp * icons / 100).toInt().coerceIn(32, 192)
++        val signature = "$tablet $dpi $desktopIcon $panel"
++        val marker = File(homeDir, ".droiddesk-autoscale-v2")
++        if (marker.exists() && marker.readText() == signature) return
 +
-+        File(dir, "setup.sh").writeText(
-+            """
-+            set -e
-+            export DEBIAN_FRONTEND=noninteractive
-+            APT="apt-get -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold"
-+            dpkg --force-confdef --force-confold --configure -a
-+            ${'$'}APT update
-+            ${'$'}APT install locales dbus-x11 xfce4 xfce4-terminal mousepad x11-xkb-utils fonts-dejavu
-+            sed -i 's/^# *ru_RU.UTF-8/ru_RU.UTF-8/' /etc/locale.gen
-+            locale-gen
-+            update-locale LANG=ru_RU.UTF-8
-+            mkdir -p /root/Desktop
-+            printf '%s\n' '[Desktop Entry]' 'Type=Application' 'Name=Обычный режим' \
-+                'Exec=sh -c "rm -f /mnt/droiddesk/active; xfce4-session-logout --logout"' \
-+                'Icon=system-log-out' > /root/Desktop/native.desktop
-+            chmod +x /root/Desktop/native.desktop
-+            """.trimIndent() + "\n",
-+        )
++        // Phones maximize new windows; tablets keep ordinary, movable windows.
++        File(homeDir, ".config/autostart/droiddesk-automax.desktop").apply {
++            parentFile?.mkdirs()
++            writeText(
++                "[Desktop Entry]\nType=Application\nName=Fit windows\n" +
++                    "Exec=sh -c 'command -v devilspie2 >/dev/null 2>&1 && exec devilspie2'\n" +
++                    "Hidden=$tablet\n",
++            )
++        }
 +
-+        onProgress?.invoke(0.5, "Установка XFCE и русского языка (долго)...")
-+        val command = login.trimEnd() + " bash /mnt/droiddesk/setup.sh"
-+        File(dir, "setup-host.sh").writeText(command + "\n")
-+        if (executeCommand("bash \"${File(dir, "setup-host.sh").absolutePath}\"").startsWith("Error:")) return false
++        val dir = File(homeDir, ".config/xfce4/xfconf/xfce-perchannel-xml")
++        fun set(file: String, name: String, value: (Int) -> Int) {
++            val f = File(dir, file)
++            if (!f.isFile) return
++            val pattern = Regex("(name=\"" + name + "\" type=\"u?int\" value=\")(\\d+)")
++            var index = 0
++            f.writeText(pattern.replace(f.readText()) { it.groupValues[1] + value(index++) })
++        }
 +
-+        val start = File(binDir, "start-debian-ru")
-+        start.writeText(
-+            "#!$bash\n" + login.trimEnd() +
-+                " env DISPLAY=:0 LANG=ru_RU.UTF-8 LANGUAGE=ru PULSE_SERVER=127.0.0.1" +
-+                " dbus-launch --exit-with-session sh -c " +
-+                "'setxkbmap -layout us,ru -option grp:alt_shift_toggle; exec startxfce4'\n",
-+        )
-+        start.setExecutable(true, false)
-+
-+        // Shortcut on the native desktop to switch back to Debian later.
-+        val shortcut = File(homeDir, "Desktop/debian-ru.desktop").apply { parentFile?.mkdirs() }
-+        shortcut.writeText(
-+            "[Desktop Entry]\nType=Application\nName=Debian (русский)\nIcon=system-run\n" +
-+                "Exec=sh -c \"touch '${dir.absolutePath}/active'; xfce4-session-logout --logout\"\n",
-+        )
-+        shortcut.setExecutable(true, false)
-+
-+        File(dir, "installed").writeText("1")
-+        File(dir, "active").writeText("1")
-+        return true
++        set("xsettings.xml", "DPI") { dpi }
++        set("xfce4-desktop.xml", "icon-size") { desktopIcon }
++        // Panels appear in this order in the profile: top bar, then dock.
++        set("xfce4-panel.xml", "size") { (if (it == 0) 45 else 88) * panel / 100 }
++        set("xfce4-panel.xml", "icon-size") { (if (it == 0) 30 else 60) * panel / 100 }
++        marker.writeText(signature)
 +    }
 +
      fun installOptionalApp(
          appId: String,
          onProgress: ((Double, String) -> Unit)? = null,
-@@ -1579,6 +1643,7 @@ class LinuxRuntime(private val context: Context) {
-                 installOptionalPackages(listOf("imagemagick"), onProgress, 0.55)
-             }
-             "proot_debian" -> installMinimalDebian(onProgress)
-+            "debian_ru" -> installDebianRu(onProgress)
-             else -> false
-         }
- 
-@@ -1748,7 +1813,7 @@ class LinuxRuntime(private val context: Context) {
+@@ -1748,7 +1796,7 @@ class LinuxRuntime(private val context: Context) {
          if (packageOperationCancelled) return cancelled(onProgress)
          onProgress(0.88, "Finishing up...")
          patchShebangs(force = true)
@@ -131,62 +134,988 @@ index dd22d99..323fb41 100644
          refreshDesktopMenus()
          val remaining = getUpgradablePackages(refresh = false).size
          val ok = !output.startsWith("Error:") && remaining < packages.size
-@@ -2079,7 +2144,8 @@ class LinuxRuntime(private val context: Context) {
-         // X server already exists, which corrupts DISPLAY on recent Android
-         // releases. The session binary starts the same XFCE components and
-         // preserves DroidDesk's prepared environment.
--        val desktopCommand = "xfce4-session"
-+        val debianRu = File(prefixDir, "var/droiddesk/active").exists()
-+        val desktopCommand = if (debianRu) File(binDir, "start-debian-ru").absolutePath else "xfce4-session"
+@@ -1992,6 +2040,7 @@ class LinuxRuntime(private val context: Context) {
+                     ".local/share/backgrounds/droiddesk-ubuntu-touch.jpg",
+                 ),
+             )
++            applyAndroidSizing()
+             AndroidAppBridge.syncLaunchers(
+                 context = context,
+                 homeDir = homeDir,
+diff --git a/app/android/app/src/main/kotlin/com/orailnoor/droiddesk/view/DesktopActivity.kt b/app/android/app/src/main/kotlin/com/orailnoor/droiddesk/view/DesktopActivity.kt
+index 77f915d..23e65cf 100644
+--- a/app/android/app/src/main/kotlin/com/orailnoor/droiddesk/view/DesktopActivity.kt
++++ b/app/android/app/src/main/kotlin/com/orailnoor/droiddesk/view/DesktopActivity.kt
+@@ -248,6 +248,14 @@ class DesktopActivity : Activity() {
  
-         val runScript = """
-             # ── Disable AT-SPI accessibility bus ──
+     private fun setupLorieView() {
+         Log.i(TAG, "Setting up LorieView")
++        val ui = getSharedPreferences("droiddesk_ui", MODE_PRIVATE)
++        X11InputController.DISPLAY_SCALE_PERCENT = ui.getInt("resolution", 150)
++        // Keep windows and panels clear of rounded screen corners.
++        val margin = (ui.getInt("margin", 8) * resources.displayMetrics.density).toInt()
++        findViewById<android.view.View>(android.R.id.content).apply {
++            setBackgroundColor(android.graphics.Color.BLACK)
++            setPadding(margin, margin, margin, margin)
++        }
+         X11InputController.configureDisplayScale()
+         TermuxMainActivity.getInstance().initLorieView(this)
+         lorieView = TermuxMainActivity.getInstance().lorieView
+diff --git a/app/android/app/src/main/kotlin/com/orailnoor/droiddesk/x11/X11InputController.kt b/app/android/app/src/main/kotlin/com/orailnoor/droiddesk/x11/X11InputController.kt
+index 1f712e9..3562d90 100644
+--- a/app/android/app/src/main/kotlin/com/orailnoor/droiddesk/x11/X11InputController.kt
++++ b/app/android/app/src/main/kotlin/com/orailnoor/droiddesk/x11/X11InputController.kt
+@@ -71,7 +71,7 @@ class X11InputController(
+ 
+     companion object {
+         private const val KEY_MODE = "mode"
+-        const val DISPLAY_SCALE_PERCENT = 150
++        var DISPLAY_SCALE_PERCENT = 150
+ 
+         /** Must run before LorieView is measured so Xwayland starts at the scaled resolution. */
+         fun configureDisplayScale() {
 diff --git a/app/lib/screens/apps/app_catalog_screen.dart b/app/lib/screens/apps/app_catalog_screen.dart
-index 85ccc87..328cab2 100644
+index 85ccc87..f87d4fb 100644
 --- a/app/lib/screens/apps/app_catalog_screen.dart
 +++ b/app/lib/screens/apps/app_catalog_screen.dart
-@@ -331,6 +331,16 @@ class _AppCatalogScreenState extends State<AppCatalogScreen> {
-     final state = context.watch<AppState>();
-     final apps = [
-       ..._featured,
-+      if (!state.hasRoot)
-+        const _FeaturedApp(
-+          'debian_ru',
-+          'Debian (русский)',
-+          'XFCE на русском. После установки перезапустите рабочий стол.',
-+          Icons.translate_rounded,
-+          Color(0xFFD70A53),
-+          optional: true,
-+          iconNames: ['distributor-logo-debian'],
+@@ -209,11 +209,11 @@ class _AppCatalogScreenState extends State<AppCatalogScreen> {
+         actions: [
+           TextButton(
+             onPressed: () => Navigator.pop(context, false),
+-            child: const Text('Cancel'),
++            child: const Text('Отмена'),
+           ),
+           FilledButton(
+             onPressed: () => Navigator.pop(context, true),
+-            child: const Text('Remove'),
++            child: const Text('Удалить'),
+           ),
+         ],
+       ),
+@@ -291,7 +291,7 @@ class _AppCatalogScreenState extends State<AppCatalogScreen> {
+               Padding(
+                 padding: const EdgeInsets.fromLTRB(20, 20, 20, 8),
+                 child: DroidSegmentedTabs(
+-                  labels: const ['Featured', 'Browse', 'Updates', 'Installed'],
++                  labels: const ['Featured', 'Browse', 'Обновления', 'Установлено'],
+                   icons: const [
+                     Icons.auto_awesome_rounded,
+                     Icons.search_rounded,
+@@ -544,7 +544,7 @@ class _AppCatalogScreenState extends State<AppCatalogScreen> {
+                             Expanded(
+                               child: Text(
+                                 _checkingUpdates
+-                                    ? 'Checking for updates…'
++                                    ? 'Проверка обновлений…'
+                                     : 'Ready to install',
+                                 style: DroidTheme.bodySm,
+                                 maxLines: 1,
+@@ -559,7 +559,7 @@ class _AppCatalogScreenState extends State<AppCatalogScreen> {
+                   if (_updates.isNotEmpty) ...[
+                     const SizedBox(width: 10),
+                     _capsule(
+-                      label: 'Update all',
++                      label: 'Обновить всё',
+                       compact: true,
+                       color: DroidTheme.primary,
+                       filled: true,
+@@ -631,7 +631,7 @@ class _AppCatalogScreenState extends State<AppCatalogScreen> {
+           active
+               ? _actionButton(package)
+               : _capsule(
+-                  label: 'Update',
++                  label: 'Обновить',
+                   color: DroidTheme.primary,
+                   onTap: busy ? null : () => _updateOne(package),
+                 ),
+@@ -837,7 +837,7 @@ class _AppCatalogScreenState extends State<AppCatalogScreen> {
+     }
+     if (installed && allowRemove && package.removable) {
+       return _capsule(
+-        label: 'Remove',
++        label: 'Удалить',
+         color: DroidTheme.error,
+         onTap: busy ? null : () => _remove(package),
+       );
+@@ -882,7 +882,7 @@ class _AppCatalogScreenState extends State<AppCatalogScreen> {
+             const Icon(Icons.check_rounded, size: 15, color: DroidTheme.accent),
+             const SizedBox(width: 4),
+             Text(
+-              'Installed',
++              'Установлено',
+               style: DroidTheme.label.copyWith(
+                 color: DroidTheme.accent,
+                 letterSpacing: 0.1,
+@@ -893,7 +893,7 @@ class _AppCatalogScreenState extends State<AppCatalogScreen> {
+       );
+     }
+     return _capsule(
+-      label: 'Get',
++      label: 'Скачать',
+       color: DroidTheme.primary,
+       filled: prominent,
+       onTap: busy
+@@ -981,7 +981,7 @@ class _PackageItem {
+     this.description = '',
+     this.version = '',
+     this.currentVersion = '',
+-    this.section = 'System',
++    this.section = 'Системная',
+     this.installed = false,
+     this.gui = false,
+     this.removable = true,
+@@ -992,7 +992,7 @@ class _PackageItem {
+     description: map['description']?.toString() ?? '',
+     version: map['version']?.toString() ?? '',
+     currentVersion: map['currentVersion']?.toString() ?? '',
+-    section: map['section']?.toString() ?? 'System',
++    section: map['section']?.toString() ?? 'Системная',
+     installed: map['installed'] == true,
+     gui: map['gui'] == true,
+     removable: map['removable'] != false,
+diff --git a/app/lib/screens/desktop_tools_screen.dart b/app/lib/screens/desktop_tools_screen.dart
+index 367c80d..67f7c59 100644
+--- a/app/lib/screens/desktop_tools_screen.dart
++++ b/app/lib/screens/desktop_tools_screen.dart
+@@ -99,7 +99,7 @@ class _DesktopToolsScreenState extends State<DesktopToolsScreen> {
+         actions: [
+           TextButton(
+             onPressed: () => Navigator.pop(context, false),
+-            child: const Text('Cancel'),
++            child: const Text('Отмена'),
+           ),
+           FilledButton(
+             onPressed: () => Navigator.pop(context, true),
+@@ -139,7 +139,7 @@ class _DesktopToolsScreenState extends State<DesktopToolsScreen> {
+         actions: [
+           TextButton(
+             onPressed: () => Navigator.pop(context, false),
+-            child: const Text('Cancel'),
++            child: const Text('Отмена'),
+           ),
+           TextButton(
+             onPressed: () => Navigator.pop(context, true),
+@@ -165,8 +165,8 @@ class _DesktopToolsScreenState extends State<DesktopToolsScreen> {
+             crossAxisAlignment: CrossAxisAlignment.start,
+             children: [
+               DroidPageHeader(
+-                title: 'Desktop Tools',
+-                subtitle: 'Dock apps and desktop backups',
++                title: 'Инструменты',
++                subtitle: 'Док-панель и резервные копии',
+               ),
+               Padding(
+                 padding: const EdgeInsets.fromLTRB(20, 20, 20, 8),
+diff --git a/app/lib/screens/home_screen.dart b/app/lib/screens/home_screen.dart
+index c411e25..a3ac507 100644
+--- a/app/lib/screens/home_screen.dart
++++ b/app/lib/screens/home_screen.dart
+@@ -6,6 +6,7 @@ import 'package:droiddesk/theme/droid_theme.dart';
+ import 'package:droiddesk/widgets/package_operation_card.dart';
+ import 'package:droiddesk/widgets/update_sheet.dart';
+ import 'package:droiddesk/screens/storage_screen.dart';
++import 'package:droiddesk/screens/ui_settings_screen.dart';
+ import 'package:droiddesk/state/app_state.dart';
+ import 'package:droiddesk/services/platform_bridge.dart';
+ import 'package:droiddesk/screens/setup/de_install_screen.dart';
+@@ -68,8 +69,8 @@ class HomeScreen extends StatelessWidget {
+                           Text('DroidDesk', style: DroidTheme.headingMd),
+                           Text(
+                             state.isRunning
+-                                ? 'Desktop Environment is running'
+-                                : 'Desktop Environment',
++                                ? 'Рабочий стол запущен'
++                                : 'Рабочий стол',
+                             style: DroidTheme.bodySm.copyWith(
+                               color: state.isRunning
+                                   ? DroidTheme.accent
+@@ -87,8 +88,8 @@ class HomeScreen extends StatelessWidget {
+                         child: IconButton(
+                           onPressed: () => state.toggleThemeMode(),
+                           tooltip: state.isDarkMode
+-                              ? 'Switch to Light Theme'
+-                              : 'Switch to Dark Theme',
++                              ? 'Светлая тема'
++                              : 'Тёмная тема',
+                           icon: Icon(
+                             state.isDarkMode
+                                 ? Icons.light_mode_outlined
+@@ -147,7 +148,7 @@ class HomeScreen extends StatelessWidget {
+                 child: Padding(
+                   padding: const EdgeInsets.fromLTRB(24, 20, 24, 0),
+                   child: Text(
+-                    'Workspace',
++                    'Рабочее пространство',
+                     style: DroidTheme.headingMd,
+                   ).animate().fadeIn(delay: 200.ms, duration: 400.ms),
+                 ),
+@@ -164,8 +165,8 @@ class HomeScreen extends StatelessWidget {
+                               if (!state.isDEInstalled) ...[
+                                 _ActionCard(
+                                   icon: Icons.download_rounded,
+-                                  title: 'Install Desktop Environment',
+-                                  subtitle: 'Prepare your desktop workspace',
++                                  title: 'Установить рабочий стол',
++                                  subtitle: 'Подготовка рабочего стола',
+                                   color: DroidTheme.secondary,
+                                   onTap: () {
+                                     Navigator.of(context).push(
+@@ -184,9 +185,9 @@ class HomeScreen extends StatelessWidget {
+                                   padding: const EdgeInsets.only(bottom: 10),
+                                   child: _ActionCard(
+                                     icon: Icons.fullscreen_rounded,
+-                                    title: 'Return to Desktop',
++                                    title: 'Вернуться на рабочий стол',
+                                     subtitle:
+-                                        'Your session is waiting in the background',
++                                        'Сеанс ждёт в фоне',
+                                     color: DroidTheme.primary,
+                                     gradient: DroidTheme.primaryGradient,
+                                     onTap: () {
+@@ -200,11 +201,11 @@ class HomeScreen extends StatelessWidget {
+                                     ? Icons.stop_circle_rounded
+                                     : Icons.desktop_mac_rounded,
+                                 title: state.isRunning
+-                                    ? 'Stop Server'
+-                                    : 'Launch Desktop',
++                                    ? 'Остановить'
++                                    : 'Запустить рабочий стол',
+                                 subtitle: state.isRunning
+-                                    ? 'Shutdown Linux environment'
+-                                    : 'Open your Desktop Environment',
++                                    ? 'Выключить Linux'
++                                    : 'Открыть рабочий стол',
+                                 color: state.isRunning
+                                     ? DroidTheme.error
+                                     : DroidTheme.primary,
+@@ -238,8 +239,8 @@ class HomeScreen extends StatelessWidget {
+                               // ── Terminal ──
+                               _ActionCard(
+                                 icon: Icons.terminal_rounded,
+-                                title: 'Terminal',
+-                                subtitle: 'Open the Linux command line',
++                                title: 'Терминал',
++                                subtitle: 'Открыть командную строку Linux',
+                                 color: DroidTheme.secondary,
+                                 onTap: () {
+                                   state.useNativeTerminal();
+@@ -253,7 +254,7 @@ class HomeScreen extends StatelessWidget {
+                                 const SizedBox(height: 10),
+                                 _ActionCard(
+                                   icon: Icons.inventory_2_rounded,
+-                                  title: 'Debian shell',
++                                  title: 'Оболочка Debian',
+                                   subtitle:
+                                       'Open the optional minimal PRoot compatibility environment',
+                                   color: const Color(0xFFD70A53),
+@@ -266,8 +267,8 @@ class HomeScreen extends StatelessWidget {
+ 
+                               _ActionCard(
+                                 icon: Icons.apps_rounded,
+-                                title: 'Add applications',
+-                                subtitle: 'Expand your Linux workspace',
++                                title: 'Добавить приложения',
++                                subtitle: 'Расширьте возможности Linux',
+                                 color: DroidTheme.primaryLight,
+                                 onTap: () {
+                                   Navigator.of(context).push(
+@@ -291,7 +292,7 @@ class HomeScreen extends StatelessWidget {
+                 child: Padding(
+                   padding: const EdgeInsets.fromLTRB(24, 24, 24, 0),
+                   child: Text(
+-                    'Device',
++                    'Устройство',
+                     style: DroidTheme.headingMd,
+                   ).animate().fadeIn(delay: 500.ms, duration: 400.ms),
+                 ),
+@@ -309,21 +310,21 @@ class HomeScreen extends StatelessWidget {
+                     ),
+                     child: Column(
+                       children: [
+-                        _infoRow('Workspace', 'Desktop Environment'),
++                        _infoRow('Рабочее пространство', 'Рабочий стол'),
+                         _divider(),
+                         _infoRow(
+-                          'Renderer',
++                          'Отрисовка',
+                           state.deviceInfo['graphicsMode']?.toString() ??
+-                              'Automatic',
++                              'Автоматически',
+                         ),
+                         _divider(),
+                         _infoRow(
+-                          'Device',
++                          'Устройство',
+                           '${state.deviceInfo['brand'] ?? ''} ${state.deviceInfo['model'] ?? ''}',
+                         ),
+                         _divider(),
+                         _infoRow(
+-                          'Storage available',
++                          'Свободное место',
+                           '${state.deviceInfo['availableStorageMB'] ?? '—'} MB',
+                         ),
+                       ],
+@@ -400,7 +401,7 @@ class HomeScreen extends StatelessWidget {
+               crossAxisAlignment: CrossAxisAlignment.start,
+               children: [
+                 Text(
+-                  state.isRunning ? 'Desktop active' : 'Ready when you are',
++                  state.isRunning ? 'Рабочий стол активен' : 'Всё готово к запуску',
+                   style: DroidTheme.headingSm.copyWith(
+                     color: state.isRunning
+                         ? activeTitleColor
+@@ -411,7 +412,7 @@ class HomeScreen extends StatelessWidget {
+                 Text(
+                   state.isRunning
+                       ? 'Desktop Environment · ${_distroLabel(state.installedDistro)}'
+-                      : 'Launch Desktop Environment to begin',
++                      : 'Запустите рабочий стол, чтобы начать',
+                   style: DroidTheme.bodySm.copyWith(
+                     color: state.isRunning
+                         ? activeSubtitleColor
+@@ -512,15 +513,15 @@ class HomeScreen extends StatelessWidget {
+                     ),
+                   ),
+                   const SizedBox(height: 18),
+-                  Text('Settings', style: DroidTheme.headingLg),
++                  Text('Настройки', style: DroidTheme.headingLg),
+                   const SizedBox(height: 22),
+ 
+-                  _SettingsSectionLabel('Appearance'),
++                  _SettingsSectionLabel('Оформление'),
+                   Row(
+                     children: [
+                       Expanded(
+                         child: _ThemeOption(
+-                          label: 'Dark',
++                          label: 'Тёмная',
+                           icon: Icons.dark_mode_rounded,
+                           preview: const [Color(0xFF000000), Color(0xFF1C1C1E)],
+                           selected: state.themeMode == ThemeMode.dark,
+@@ -530,7 +531,7 @@ class HomeScreen extends StatelessWidget {
+                       const SizedBox(width: 10),
+                       Expanded(
+                         child: _ThemeOption(
+-                          label: 'Light',
++                          label: 'Светлая',
+                           icon: Icons.light_mode_rounded,
+                           preview: const [Color(0xFFF2F2F7), Color(0xFFFFFFFF)],
+                           selected: state.themeMode == ThemeMode.light,
+@@ -540,7 +541,7 @@ class HomeScreen extends StatelessWidget {
+                       const SizedBox(width: 10),
+                       Expanded(
+                         child: _ThemeOption(
+-                          label: 'System',
++                          label: 'Системная',
+                           icon: Icons.brightness_auto_rounded,
+                           preview: const [Color(0xFF000000), Color(0xFFF2F2F7)],
+                           selected: state.themeMode == ThemeMode.system,
+@@ -551,14 +552,14 @@ class HomeScreen extends StatelessWidget {
+                   ),
+                   const SizedBox(height: 26),
+ 
+-                  _SettingsSectionLabel('Desktop'),
++                  _SettingsSectionLabel('Рабочий стол'),
+                   _SettingsGroup(
+                     children: [
+                       _SettingsRow(
+                         icon: Icons.bolt_rounded,
+                         color: DroidTheme.primary,
+-                        title: 'Open automatically',
+-                        subtitle: 'Start the desktop on launch',
++                        title: 'Открывать автоматически',
++                        subtitle: 'Запускать рабочий стол при открытии',
+                         trailing: Switch.adaptive(
+                           value: state.autoStartDesktop,
+                           activeThumbColor: Colors.white,
+@@ -575,8 +576,8 @@ class HomeScreen extends StatelessWidget {
+                       _SettingsRow(
+                         icon: Icons.auto_awesome_rounded,
+                         color: DroidTheme.accent,
+-                        title: 'Desktop Tools',
+-                        subtitle: 'Dock apps and desktop backups',
++                        title: 'Инструменты',
++                        subtitle: 'Док-панель и резервные копии',
+                         onTap: () {
+                           Navigator.pop(sheetContext);
+                           Navigator.of(pageContext).push(
+@@ -590,7 +591,7 @@ class HomeScreen extends StatelessWidget {
+                   ),
+                   const SizedBox(height: 26),
+ 
+-                  _SettingsSectionLabel('System'),
++                  _SettingsSectionLabel('Системная'),
+                   FutureBuilder<List<bool>>(
+                     future: Future.wait([
+                       DroidDeskPlatform.isDefaultLauncher(),
+@@ -605,9 +606,9 @@ class HomeScreen extends StatelessWidget {
+                           _SettingsRow(
+                             icon: Icons.system_update_rounded,
+                             color: DroidTheme.primary,
+-                            title: 'App version',
++                            title: 'Версия приложения',
+                             subtitle: state.isCheckingUpdate
+-                                ? 'Checking for updates…'
++                                ? 'Проверка обновлений…'
+                                 : state.availableUpdate != null
+                                     ? 'v${state.availableUpdate!.version} available'
+                                     : state.updateErrorCode == 'network'
+@@ -615,7 +616,7 @@ class HomeScreen extends StatelessWidget {
+                                         : 'v${state.appVersion} · Tap to check for updates',
+                             trailing: state.availableUpdate != null
+                                 ? const _StatusPill(
+-                                    label: 'Update',
++                                    label: 'Обновить',
+                                     color: DroidTheme.primary,
+                                     icon: Icons.arrow_circle_down_rounded,
+                                   )
+@@ -630,11 +631,23 @@ class HomeScreen extends StatelessWidget {
+                               }
+                             },
+                           ),
++                          _SettingsRow(
++                            icon: Icons.aspect_ratio_rounded,
++                            color: const Color(0xFF0A84FF),
++                            title: 'Экран и оформление',
++                            subtitle: 'Размеры, отступы, телефон или планшет',
++                            onTap: () {
++                              Navigator.pop(sheetContext);
++                              Navigator.of(pageContext).push(
++                                MaterialPageRoute(builder: (_) => const UiSettingsScreen()),
++                              );
++                            },
++                          ),
+                           _SettingsRow(
+                             icon: Icons.pie_chart_rounded,
+                             color: const Color(0xFFBF5AF2),
+-                            title: 'Storage',
+-                            subtitle: 'Space used by Linux and clean-up',
++                            title: 'Память',
++                            subtitle: 'Занятое место и очистка',
+                             onTap: () {
+                               Navigator.pop(sheetContext);
+                               Navigator.of(pageContext).push(
+@@ -646,16 +659,16 @@ class HomeScreen extends StatelessWidget {
+                             _SettingsRow(
+                               icon: Icons.battery_charging_full_rounded,
+                               color: DroidTheme.accent,
+-                              title: 'Battery optimization',
+-                              subtitle: 'Unrestricted in background',
+-                              trailing: _StatusPill(label: 'Allowed'),
++                              title: 'Оптимизация батареи',
++                              subtitle: 'Без ограничений в фоне',
++                              trailing: _StatusPill(label: 'Разрешено'),
+                             )
+                           else
+                             _SettingsRow(
+                               icon: Icons.battery_charging_full_rounded,
+                               color: DroidTheme.warning,
+-                              title: 'Battery optimization',
+-                              subtitle: 'Keep the session alive in background',
++                              title: 'Оптимизация батареи',
++                              subtitle: 'Не закрывать сеанс в фоне',
+                               onTap: () {
+                                 DroidDeskPlatform.requestBatteryOptimization();
+                                 Navigator.pop(sheetContext);
+@@ -665,8 +678,8 @@ class HomeScreen extends StatelessWidget {
+                             _SettingsRow(
+                               icon: Icons.home_rounded,
+                               color: DroidTheme.error,
+-                              title: 'Stop using as Home app',
+-                              subtitle: 'Choose another launcher',
++                              title: 'Не использовать как главный экран',
++                              subtitle: 'Выбрать другой лаунчер',
+                               onTap: () {
+                                 Navigator.pop(sheetContext);
+                                 _confirmUnsetLauncher(pageContext);
+@@ -676,8 +689,8 @@ class HomeScreen extends StatelessWidget {
+                             _SettingsRow(
+                               icon: Icons.home_rounded,
+                               color: DroidTheme.secondary,
+-                              title: 'Set as Home app',
+-                              subtitle: 'Open Linux when the phone starts',
++                              title: 'Сделать главным экраном',
++                              subtitle: 'Открывать Linux при включении телефона',
+                               onTap: () {
+                                 Navigator.pop(sheetContext);
+                                 DroidDeskPlatform.requestDefaultLauncher();
+@@ -700,18 +713,18 @@ class HomeScreen extends StatelessWidget {
+     final confirmed = await showDialog<bool>(
+       context: context,
+       builder: (dialogContext) => AlertDialog(
+-        title: const Text('Change default launcher?'),
++        title: const Text('Сменить лаунчер?'),
+         content: const Text(
+           'DroidDesk will stop opening automatically as your Home app. Android will ask you to choose another launcher.',
+         ),
+         actions: [
+           TextButton(
+             onPressed: () => Navigator.pop(dialogContext, false),
+-            child: const Text('Cancel'),
++            child: const Text('Отмена'),
+           ),
+           FilledButton(
+             onPressed: () => Navigator.pop(dialogContext, true),
+-            child: const Text('Change launcher'),
++            child: const Text('Сменить лаунчер'),
+           ),
+         ],
+       ),
+@@ -813,7 +826,7 @@ class _TerminalSheetState extends State<_TerminalSheet> {
+   void _copyOutput() {
+     Clipboard.setData(ClipboardData(text: widget.state.terminalOutput.join()));
+     ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+-      const SnackBar(content: Text('Terminal output copied')),
++      const SnackBar(content: Text('Вывод терминала скопирован')),
+     );
+   }
+ 
+@@ -994,7 +1007,7 @@ class _TerminalSheetState extends State<_TerminalSheet> {
+                       child: Column(
+                         crossAxisAlignment: CrossAxisAlignment.start,
+                         children: [
+-                          Text('Terminal', style: DroidTheme.headingSm),
++                          Text('Терминал', style: DroidTheme.headingSm),
+                           Text(runtime, style: DroidTheme.bodySm),
+                         ],
+                       ),
+@@ -1002,21 +1015,21 @@ class _TerminalSheetState extends State<_TerminalSheet> {
+                     _headerButton(
+                       icon: Icons.copy_all_rounded,
+                       color: DroidTheme.textSecondary,
+-                      tooltip: 'Copy output',
++                      tooltip: 'Копировать вывод',
+                       onTap: _copyOutput,
+                     ),
+                     const SizedBox(width: 8),
+                     _headerButton(
+                       icon: Icons.cleaning_services_rounded,
+                       color: DroidTheme.textSecondary,
+-                      tooltip: 'Clear (Ctrl+L)',
++                      tooltip: 'Очистить (Ctrl+L)',
+                       onTap: state.clearTerminal,
+                     ),
+                     const SizedBox(width: 8),
+                     _headerButton(
+                       icon: Icons.stop_rounded,
+                       color: DroidTheme.error,
+-                      tooltip: 'Stop command (Ctrl+C)',
++                      tooltip: 'Прервать команду (Ctrl+C)',
+                       onTap: _interrupt,
+                     ),
+                   ],
+@@ -1128,7 +1141,7 @@ class _TerminalSheetState extends State<_TerminalSheet> {
+                 border: InputBorder.none,
+                 isDense: true,
+                 contentPadding: const EdgeInsets.symmetric(vertical: 10),
+-                hintText: _ctrlArmed ? 'Ctrl + letter (C, L, U, A, E)' : 'Enter a command',
++                hintText: _ctrlArmed ? 'Ctrl + letter (C, L, U, A, E)' : 'Введите команду',
+                 hintStyle: DroidTheme.mono.copyWith(fontSize: 13, color: _muted),
+               ),
+             ),
+diff --git a/app/lib/screens/setup/de_install_screen.dart b/app/lib/screens/setup/de_install_screen.dart
+index 892a2b4..71bd99d 100644
+--- a/app/lib/screens/setup/de_install_screen.dart
++++ b/app/lib/screens/setup/de_install_screen.dart
+@@ -88,9 +88,9 @@ class _DEInstallScreenState extends State<DEInstallScreen> {
+                   // ── Header ──
+                   Text(
+                     isDone
+-                        ? 'Installation Complete'
++                        ? 'Установка завершена'
+                         : hasError
+-                        ? 'Installation Failed'
++                        ? 'Ошибка установки'
+                         : 'Configuring\nLinux Workstation',
+                     style: DroidTheme.headingXl.copyWith(color: Colors.white),
+                     textAlign: TextAlign.center,
+@@ -99,8 +99,8 @@ class _DEInstallScreenState extends State<DEInstallScreen> {
+                   const SizedBox(height: 8),
+                   Text(
+                     isDone
+-                        ? 'Your Linux environment is ready.'
+-                        : 'Downloading and configuring system packages.',
++                        ? 'Окружение Linux готово.'
++                        : 'Загрузка и настройка системных пакетов.',
+                     style: DroidTheme.bodyMd.copyWith(color: Colors.white60),
+                     textAlign: TextAlign.center,
+                   ).animate().fadeIn(delay: 200.ms),
+@@ -189,7 +189,7 @@ class _DEInstallScreenState extends State<DEInstallScreen> {
+                         backgroundColor: DroidTheme.primary,
+                       ),
+                       child: Text(
+-                        'Return to Home',
++                        'На главную',
+                         style: DroidTheme.headingSm.copyWith(
+                           color: Colors.white,
+                         ),
+@@ -209,7 +209,7 @@ class _DEInstallScreenState extends State<DEInstallScreen> {
+                         backgroundColor: DroidTheme.error,
+                       ),
+                       child: Text(
+-                        'Go Back',
++                        'Назад',
+                         style: DroidTheme.headingSm.copyWith(
+                           color: Colors.white,
+                         ),
+@@ -229,7 +229,7 @@ class _DEInstallScreenState extends State<DEInstallScreen> {
+                           color: DroidTheme.primary,
+                         ),
+                         label: Text(
+-                          'Support Open Source',
++                          'Поддержать Open Source',
+                           style: DroidTheme.bodySm.copyWith(
+                             color: Colors.white70,
+                           ),
+diff --git a/app/lib/screens/setup/setup_progress.dart b/app/lib/screens/setup/setup_progress.dart
+index c2c6aab..d0b3bb9 100644
+--- a/app/lib/screens/setup/setup_progress.dart
++++ b/app/lib/screens/setup/setup_progress.dart
+@@ -43,18 +43,18 @@ class _SetupProgressScreenState extends State<SetupProgressScreen> {
+                 color: DroidTheme.warning,
+                 size: 38,
+               ),
+-              title: const Text('Low storage'),
++              title: const Text('Мало места'),
+               content: Text(
+                 'Only $freeStorage MB is available. Desktop Essentials works best with at least 2 GB free. You can continue, but package installation may fail.',
+               ),
+               actions: [
+                 TextButton(
+                   onPressed: () => Navigator.pop(dialogContext, false),
+-                  child: const Text('Go back'),
++                  child: const Text('Назад'),
+                 ),
+                 ElevatedButton(
+                   onPressed: () => Navigator.pop(dialogContext, true),
+-                  child: const Text('Continue anyway'),
++                  child: const Text('Всё равно продолжить'),
+                 ),
+               ],
+             ),
+@@ -90,7 +90,7 @@ class _SetupProgressScreenState extends State<SetupProgressScreen> {
+               actions: [
+                 TextButton(
+                   onPressed: () => Navigator.pop(dialogContext, false),
+-                  child: const Text('Cancel'),
++                  child: const Text('Отмена'),
+                 ),
+                 ElevatedButton(
+                   onPressed: () => Navigator.pop(dialogContext, true),
+@@ -134,8 +134,8 @@ class _SetupProgressScreenState extends State<SetupProgressScreen> {
+                   child: IconButton(
+                     onPressed: () => state.toggleThemeMode(),
+                     tooltip: state.isDarkMode
+-                        ? 'Switch to Light Theme'
+-                        : 'Switch to Dark Theme',
++                        ? 'Светлая тема'
++                        : 'Тёмная тема',
+                     icon: Icon(
+                       state.isDarkMode
+                           ? Icons.light_mode_rounded
+@@ -241,7 +241,7 @@ class _SetupProgressScreenState extends State<SetupProgressScreen> {
+                           borderRadius: BorderRadius.circular(14),
+                         ),
+                       ),
+-                      child: const Text('Retry'),
++                      child: const Text('Повторить'),
+                     ),
+                   ),
+                 ] else if (phase.complete) ...[
+@@ -263,7 +263,7 @@ class _SetupProgressScreenState extends State<SetupProgressScreen> {
+                               borderRadius: BorderRadius.circular(14),
+                             ),
+                           ),
+-                          child: const Text('Launch DroidDesk'),
++                          child: const Text('Открыть DroidDesk'),
+                         ),
+                       )
+                       .animate()
+@@ -290,23 +290,23 @@ class _SetupProgressScreenState extends State<SetupProgressScreen> {
+       final progress = state.extractProgress;
+       return _checklistColumn([
+         _ChecklistItem(
+-          label: 'Bootstrap environment',
++          label: 'Подготовка окружения',
+           done: progress >= 0.08,
+           active: progress < 0.08,
+           progress: progress < 0.08 ? progress / 0.08 : null,
+         ),
+         _ChecklistItem(
+-          label: 'Configure package repositories',
++          label: 'Настройка репозиториев',
+           done: progress >= 0.24,
+           active: progress >= 0.08 && progress < 0.24,
+         ),
+         _ChecklistItem(
+-          label: 'Install Desktop Essentials',
++          label: 'Установка компонентов рабочего стола',
+           done: progress >= 0.70,
+           active: progress >= 0.24 && progress < 0.70,
+         ),
+         _ChecklistItem(
+-          label: 'Finalize Desktop Essentials',
++          label: 'Завершение настройки',
+           done: state.isSetupComplete,
+           active: progress >= 0.70 && !state.isSetupComplete,
+         ),
+@@ -315,26 +315,26 @@ class _SetupProgressScreenState extends State<SetupProgressScreen> {
+ 
+     final steps = [
+       _ChecklistItem(
+-        label: isChroot ? 'Root access confirmed' : 'Bootstrap environment',
++        label: isChroot ? 'Root access confirmed' : 'Подготовка окружения',
+         done:
+             state.hasRoot ||
+             (!state.isDownloading && state.downloadProgress == 0),
+         active: false,
+       ),
+       _ChecklistItem(
+-        label: isChroot ? 'Download Ubuntu rootfs' : 'Install native packages',
++        label: isChroot ? 'Download Ubuntu rootfs' : 'Установить пакеты',
+         done: state.downloadProgress >= 1.0,
+         active: state.isDownloading,
+         progress: state.isDownloading ? state.downloadProgress : null,
+       ),
+       _ChecklistItem(
+-        label: isChroot ? 'Extract rootfs' : 'Configure desktop',
++        label: isChroot ? 'Extract rootfs' : 'Настройка рабочего стола',
+         done: state.extractProgress >= 1.0,
+         active: state.isExtracting,
+         progress: state.isExtracting ? state.extractProgress : null,
+       ),
+       _ChecklistItem(
+-        label: 'Configure Linux',
++        label: 'Настройка Linux',
+         done: state.isSetupComplete,
+         active: state.extractProgress >= 1.0 && !state.isSetupComplete,
+       ),
+@@ -438,7 +438,7 @@ class _SetupProgressScreenState extends State<SetupProgressScreen> {
+   _PhaseInfo _getPhase(AppState state) {
+     if (state.errorMessage != null) {
+       return _PhaseInfo(
+-        title: 'Setup Failed',
++        title: 'Ошибка настройки',
+         message: state.errorMessage!,
+         progress: 0,
+         icon: Icons.error_outline_rounded,
+@@ -452,7 +452,7 @@ class _SetupProgressScreenState extends State<SetupProgressScreen> {
+         title: 'Downloading',
+         message: state.downloadStatus.isNotEmpty
+             ? state.downloadStatus
+-            : 'Preparing download...',
++            : 'Подготовка загрузки...',
+         progress: state.downloadProgress * 0.5, // 0–50% of total
+         icon: Icons.cloud_download_rounded,
+         error: false,
+@@ -464,11 +464,11 @@ class _SetupProgressScreenState extends State<SetupProgressScreen> {
+       if (!state.hasRoot) {
+         return _PhaseInfo(
+           title: state.extractProgress < 0.08
+-              ? 'Preparing Runtime'
+-              : 'Installing Linux',
++              ? 'Подготовка среды'
++              : 'Установка Linux',
+           message: state.extractStatus.isNotEmpty
+               ? state.extractStatus
+-              : 'Preparing native Termux environment...',
++              : 'Подготовка окружения Termux...',
+           progress: state.extractProgress,
+           icon: state.extractProgress < 0.08
+               ? Icons.inventory_2_rounded
+@@ -478,7 +478,7 @@ class _SetupProgressScreenState extends State<SetupProgressScreen> {
+         );
+       }
+       return _PhaseInfo(
+-        title: state.isInstallingDE ? 'Installing Desktop' : 'Extracting',
++        title: state.isInstallingDE ? 'Установка рабочего стола' : 'Extracting',
+         message: state.extractStatus.isNotEmpty
+             ? state.extractStatus
+             : 'Extracting filesystem...',
+@@ -493,8 +493,8 @@ class _SetupProgressScreenState extends State<SetupProgressScreen> {
+ 
+     if (state.isSetupComplete) {
+       return _PhaseInfo(
+-        title: 'Setup Complete!',
+-        message: 'Your Linux desktop is ready to launch.',
++        title: 'Настройка завершена!',
++        message: 'Рабочий стол Linux готов к запуску.',
+         progress: 1.0,
+         icon: Icons.check_circle_rounded,
+         error: false,
+@@ -504,8 +504,8 @@ class _SetupProgressScreenState extends State<SetupProgressScreen> {
+ 
+     // Default: not started yet
+     return _PhaseInfo(
+-      title: 'Setting Up',
+-      message: 'Initializing...',
++      title: 'Настройка',
++      message: 'Инициализация...',
+       progress: 0,
+       icon: Icons.settings_rounded,
+       error: false,
+diff --git a/app/lib/screens/storage_screen.dart b/app/lib/screens/storage_screen.dart
+index 96115ef..4176a78 100644
+--- a/app/lib/screens/storage_screen.dart
++++ b/app/lib/screens/storage_screen.dart
+@@ -58,7 +58,7 @@ class _StorageScreenState extends State<StorageScreen> {
+             crossAxisAlignment: CrossAxisAlignment.start,
+             children: [
+               DroidPageHeader(
+-                title: 'Storage',
++                title: 'Память',
+                 subtitle: 'Space used by Linux on this phone',
+               ),
+               Expanded(
+diff --git a/app/lib/screens/ui_settings_screen.dart b/app/lib/screens/ui_settings_screen.dart
+new file mode 100644
+index 0000000..088dd7c
+--- /dev/null
++++ b/app/lib/screens/ui_settings_screen.dart
+@@ -0,0 +1,82 @@
++import 'package:flutter/material.dart';
++import 'package:flutter/services.dart';
++
++class UiSettingsScreen extends StatefulWidget {
++  const UiSettingsScreen({super.key});
++
++  @override
++  State<UiSettingsScreen> createState() => _UiSettingsScreenState();
++}
++
++class _UiSettingsScreenState extends State<UiSettingsScreen> {
++  static const _channel = MethodChannel('droiddesk/ui');
++  Map<String, int> _values = {};
++
++  @override
++  void initState() {
++    super.initState();
++    _load();
++  }
++
++  Future<void> _load() async {
++    final map = await _channel.invokeMapMethod<String, int>('get');
++    if (mounted) setState(() => _values = map ?? {});
++  }
++
++  void _set(String key, int value) {
++    setState(() => _values = {..._values, key: value});
++    _channel.invokeMethod('set', {'key': key, 'value': value});
++  }
++
++  Widget _slider(String title, String key, int initial, int min, int max) {
++    final value = _values[key] ?? initial;
++    return Column(
++      crossAxisAlignment: CrossAxisAlignment.start,
++      children: [
++        Text('$title: $value'),
++        Slider(
++          value: value.toDouble(),
++          min: min.toDouble(),
++          max: max.toDouble(),
++          divisions: (max - min) ~/ (max > 50 ? 5 : 1),
++          onChanged: (v) => _set(key, v.round()),
 +        ),
-       if (!state.hasRoot)
-         const _FeaturedApp(
-           'proot_debian',
-@@ -359,6 +369,27 @@ class _AppCatalogScreenState extends State<AppCatalogScreen> {
-     return ListView(
-       padding: const EdgeInsets.fromLTRB(20, 12, 20, 32),
-       children: [
-+        if (state.optionalInstallStatus.isNotEmpty)
-+          Padding(
-+            padding: const EdgeInsets.only(bottom: 16),
-+            child: Column(
-+              crossAxisAlignment: CrossAxisAlignment.stretch,
-+              children: [
-+                Text(state.optionalInstallStatus),
-+                const SizedBox(height: 8),
-+                if (state.installingOptionalApp != null)
-+                  const LinearProgressIndicator(),
-+                const SizedBox(height: 8),
-+                Text(
-+                  state.optionalInstallLog.length > 600
-+                      ? state.optionalInstallLog
-+                          .substring(state.optionalInstallLog.length - 600)
-+                      : state.optionalInstallLog,
-+                  style: const TextStyle(fontSize: 11, fontFamily: 'monospace'),
-+                ),
-+              ],
-+            ),
++      ],
++    );
++  }
++
++  @override
++  Widget build(BuildContext context) {
++    return Scaffold(
++      appBar: AppBar(title: const Text('Экран и оформление')),
++      body: ListView(
++        padding: const EdgeInsets.all(20),
++        children: [
++          SegmentedButton<int>(
++            segments: const [
++              ButtonSegment(value: 0, label: Text('Авто')),
++              ButtonSegment(value: 1, label: Text('Телефон')),
++              ButtonSegment(value: 2, label: Text('Планшет')),
++            ],
++            selected: {_values['mode'] ?? 0},
++            onSelectionChanged: (s) => _set('mode', s.first),
 +          ),
-         _heroCard(hero, itemFor(hero), installerFor(hero)),
-         const SizedBox(height: 26),
-         DroidSectionLabel('Popular apps'),
++          const SizedBox(height: 20),
++          _slider('Текст, %', 'text', 100, 70, 160),
++          _slider('Значки, %', 'icons', 100, 60, 180),
++          _slider('Панели, %', 'panel', 100, 70, 150),
++          _slider('Отступы от краёв', 'margin', 8, 0, 32),
++          _slider('Уменьшение разрешения, % (больше — крупнее)', 'resolution', 150, 100, 250),
++          const Text('Чтобы применить, остановите и снова запустите рабочий стол.'),
++          TextButton(
++            onPressed: () async {
++              await _channel.invokeMethod('reset');
++              await _load();
++            },
++            child: const Text('Вернуть автоматические'),
++          ),
++        ],
++      ),
++    );
++  }
++}
+diff --git a/app/lib/screens/welcome_screen.dart b/app/lib/screens/welcome_screen.dart
+index 7970528..16516c5 100644
+--- a/app/lib/screens/welcome_screen.dart
++++ b/app/lib/screens/welcome_screen.dart
+@@ -30,8 +30,8 @@ class WelcomeScreen extends StatelessWidget {
+                   child: IconButton(
+                     onPressed: () => state.toggleThemeMode(),
+                     tooltip: state.isDarkMode
+-                        ? 'Switch to Light Theme'
+-                        : 'Switch to Dark Theme',
++                        ? 'Светлая тема'
++                        : 'Тёмная тема',
+                     icon: Icon(
+                       state.isDarkMode
+                           ? Icons.light_mode_rounded
+diff --git a/app/lib/widgets/package_operation_card.dart b/app/lib/widgets/package_operation_card.dart
+index 233de4f..c291608 100644
+--- a/app/lib/widgets/package_operation_card.dart
++++ b/app/lib/widgets/package_operation_card.dart
+@@ -190,7 +190,7 @@ class _PackageOperationCardState extends State<PackageOperationCard> {
+                 _roundButton(
+                   icon: Icons.close_rounded,
+                   color: DroidTheme.error,
+-                  tooltip: 'Cancel',
++                  tooltip: 'Отмена',
+                   busy: state.packageCancelling,
+                   onTap: state.packageCancelling || state.packageRemoving
+                       ? null
+diff --git a/app/lib/widgets/update_sheet.dart b/app/lib/widgets/update_sheet.dart
+index 9037243..9e1863c 100644
+--- a/app/lib/widgets/update_sheet.dart
++++ b/app/lib/widgets/update_sheet.dart
+@@ -92,11 +92,11 @@ class _UpdateSheetState extends State<UpdateSheet> with WidgetsBindingObserver {
+           actions: [
+             TextButton(
+               onPressed: () => Navigator.pop(dialogContext, false),
+-              child: const Text('Cancel'),
++              child: const Text('Отмена'),
+             ),
+             FilledButton(
+               onPressed: () => Navigator.pop(dialogContext, true),
+-              child: const Text('Update'),
++              child: const Text('Обновить'),
+             ),
+           ],
+         ),
+@@ -217,7 +217,7 @@ class _UpdateSheetState extends State<UpdateSheet> with WidgetsBindingObserver {
+                   ? 'Install'
+                   : state.updateError != null
+                       ? 'Try again'
+-                      : 'Update',
++                      : 'Обновить',
+             ),
+           ),
+         const SizedBox(height: 6),
+@@ -235,7 +235,7 @@ class _UpdateSheetState extends State<UpdateSheet> with WidgetsBindingObserver {
+             Expanded(
+               child: TextButton(
+                 onPressed: () => Navigator.of(context).pop(),
+-                child: const Text('Later'),
++                child: const Text('Позже'),
+               ),
+             ),
+           ],
