@@ -1,8 +1,16 @@
 diff --git a/app/android/app/src/main/kotlin/com/orailnoor/droiddesk/runtime/LinuxRuntime.kt b/app/android/app/src/main/kotlin/com/orailnoor/droiddesk/runtime/LinuxRuntime.kt
-index dd22d99..fe0407a 100644
+index dd22d99..323fb41 100644
 --- a/app/android/app/src/main/kotlin/com/orailnoor/droiddesk/runtime/LinuxRuntime.kt
 +++ b/app/android/app/src/main/kotlin/com/orailnoor/droiddesk/runtime/LinuxRuntime.kt
-@@ -398,6 +398,7 @@ class LinuxRuntime(private val context: Context) {
+@@ -149,6 +149,7 @@ class LinuxRuntime(private val context: Context) {
+         "nodejs" to (File(binDir, "node").exists() && File(binDir, "npm").exists()),
+         "imagemagick" to (File(binDir, "magick").exists() || File(binDir, "convert").exists()),
+         "proot_debian" to isMinimalDebianInstalled(),
++        "debian_ru" to File(prefixDir, "var/droiddesk/installed").exists(),
+     )
+ 
+     private fun isMinimalDebianInstalled(): Boolean {
+@@ -398,6 +399,7 @@ class LinuxRuntime(private val context: Context) {
                  Acquire::http::Timeout "30";
                  Acquire::https::Timeout "30";
                  DPkg::Lock::Timeout "60";
@@ -10,7 +18,7 @@ index dd22d99..fe0407a 100644
                  """.trimIndent()
              )
              Log.i(TAG, "Created apt config override at ${confFile.absolutePath}")
-@@ -1259,7 +1260,8 @@ class LinuxRuntime(private val context: Context) {
+@@ -1259,7 +1261,8 @@ class LinuxRuntime(private val context: Context) {
          // pass succeeds and all requested packages are present.
          Log.i(TAG, "Running: $cmd")
          val boundedCommand = if (cmd.startsWith("dpkg --configure")) {
@@ -20,7 +28,7 @@ index dd22d99..fe0407a 100644
          } else {
              cmd
          }
-@@ -1270,7 +1272,7 @@ class LinuxRuntime(private val context: Context) {
+@@ -1270,7 +1273,7 @@ class LinuxRuntime(private val context: Context) {
              installOutput
          } else {
              executeCommand(
@@ -29,7 +37,7 @@ index dd22d99..fe0407a 100644
              )
          }
          if (configureOutput.startsWith("Error:")) {
-@@ -1344,7 +1346,7 @@ class LinuxRuntime(private val context: Context) {
+@@ -1344,7 +1347,7 @@ class LinuxRuntime(private val context: Context) {
              if (packageOperationCancelled) return false
              patchShebangs(force = true)
              val configureOutput = executeCommand(
@@ -38,7 +46,83 @@ index dd22d99..fe0407a 100644
              )
              val installed = packages.all(::isDpkgPackageInstalled)
              return installed && !configureOutput.startsWith("Error:") &&
-@@ -1748,7 +1750,7 @@ class LinuxRuntime(private val context: Context) {
+@@ -1537,6 +1540,67 @@ class LinuxRuntime(private val context: Context) {
+         return true
+     }
+ 
++    /** Full Debian XFCE with a Russian locale, running under PRoot on the embedded X server. */
++    private fun installDebianRu(onProgress: ((Double, String) -> Unit)?): Boolean {
++        if (!isMinimalDebianInstalled() && !installMinimalDebian(onProgress)) return false
++        val dir = File(prefixDir, "var/droiddesk").apply { mkdirs() }
++        val bash = File(binDir, "bash").absolutePath
++        val login = """
++            export TMPDIR="${tmpDir.absolutePath}"
++            mkdir -p "${tmpDir.absolutePath}/proot"
++            export PROOT_TMP_DIR="${tmpDir.absolutePath}/proot"
++            export PROOT_LOADER="${File(prefixDir, "libexec/proot/loader").absolutePath}"
++            export PROOT_LOADER_32="${File(prefixDir, "libexec/proot/loader32").absolutePath}"
++            exec "${File(binDir, "proot-distro").absolutePath}" login debian \
++                --bind "${tmpDir.absolutePath}:/tmp" --bind "${dir.absolutePath}:/mnt/droiddesk" --
++        """.trimIndent()
++
++        File(dir, "setup.sh").writeText(
++            """
++            set -e
++            export DEBIAN_FRONTEND=noninteractive
++            APT="apt-get -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold"
++            dpkg --force-confdef --force-confold --configure -a
++            ${'$'}APT update
++            ${'$'}APT install locales dbus-x11 xfce4 xfce4-terminal mousepad x11-xkb-utils fonts-dejavu
++            sed -i 's/^# *ru_RU.UTF-8/ru_RU.UTF-8/' /etc/locale.gen
++            locale-gen
++            update-locale LANG=ru_RU.UTF-8
++            mkdir -p /root/Desktop
++            printf '%s\n' '[Desktop Entry]' 'Type=Application' 'Name=Обычный режим' \
++                'Exec=sh -c "rm -f /mnt/droiddesk/active; xfce4-session-logout --logout"' \
++                'Icon=system-log-out' > /root/Desktop/native.desktop
++            chmod +x /root/Desktop/native.desktop
++            """.trimIndent() + "\n",
++        )
++
++        onProgress?.invoke(0.5, "Установка XFCE и русского языка (долго)...")
++        val command = login.trimEnd() + " bash /mnt/droiddesk/setup.sh"
++        File(dir, "setup-host.sh").writeText(command + "\n")
++        if (executeCommand("bash \"${File(dir, "setup-host.sh").absolutePath}\"").startsWith("Error:")) return false
++
++        val start = File(binDir, "start-debian-ru")
++        start.writeText(
++            "#!$bash\n" + login.trimEnd() +
++                " env DISPLAY=:0 LANG=ru_RU.UTF-8 LANGUAGE=ru PULSE_SERVER=127.0.0.1" +
++                " dbus-launch --exit-with-session sh -c " +
++                "'setxkbmap -layout us,ru -option grp:alt_shift_toggle; exec startxfce4'\n",
++        )
++        start.setExecutable(true, false)
++
++        // Shortcut on the native desktop to switch back to Debian later.
++        val shortcut = File(homeDir, "Desktop/debian-ru.desktop").apply { parentFile?.mkdirs() }
++        shortcut.writeText(
++            "[Desktop Entry]\nType=Application\nName=Debian (русский)\nIcon=system-run\n" +
++                "Exec=sh -c \"touch '${dir.absolutePath}/active'; xfce4-session-logout --logout\"\n",
++        )
++        shortcut.setExecutable(true, false)
++
++        File(dir, "installed").writeText("1")
++        File(dir, "active").writeText("1")
++        return true
++    }
++
+     fun installOptionalApp(
+         appId: String,
+         onProgress: ((Double, String) -> Unit)? = null,
+@@ -1579,6 +1643,7 @@ class LinuxRuntime(private val context: Context) {
+                 installOptionalPackages(listOf("imagemagick"), onProgress, 0.55)
+             }
+             "proot_debian" -> installMinimalDebian(onProgress)
++            "debian_ru" -> installDebianRu(onProgress)
+             else -> false
+         }
+ 
+@@ -1748,7 +1813,7 @@ class LinuxRuntime(private val context: Context) {
          if (packageOperationCancelled) return cancelled(onProgress)
          onProgress(0.88, "Finishing up...")
          patchShebangs(force = true)
@@ -47,3 +131,34 @@ index dd22d99..fe0407a 100644
          refreshDesktopMenus()
          val remaining = getUpgradablePackages(refresh = false).size
          val ok = !output.startsWith("Error:") && remaining < packages.size
+@@ -2079,7 +2144,8 @@ class LinuxRuntime(private val context: Context) {
+         // X server already exists, which corrupts DISPLAY on recent Android
+         // releases. The session binary starts the same XFCE components and
+         // preserves DroidDesk's prepared environment.
+-        val desktopCommand = "xfce4-session"
++        val debianRu = File(prefixDir, "var/droiddesk/active").exists()
++        val desktopCommand = if (debianRu) File(binDir, "start-debian-ru").absolutePath else "xfce4-session"
+ 
+         val runScript = """
+             # ── Disable AT-SPI accessibility bus ──
+diff --git a/app/lib/screens/apps/app_catalog_screen.dart b/app/lib/screens/apps/app_catalog_screen.dart
+index 85ccc87..b04a975 100644
+--- a/app/lib/screens/apps/app_catalog_screen.dart
++++ b/app/lib/screens/apps/app_catalog_screen.dart
+@@ -331,6 +331,16 @@ class _AppCatalogScreenState extends State<AppCatalogScreen> {
+     final state = context.watch<AppState>();
+     final apps = [
+       ..._featured,
++      if (!state.hasRoot)
++        const _FeaturedApp(
++          'debian_ru',
++          'Debian (русский)',
++          'XFCE на русском. После установки перезапустите рабочий стол.',
++          Icons.translate_rounded,
++          Color(0xFFD70A53),
++          optional: true,
++          iconNames: ['distributor-logo-debian'],
++        ),
+       if (!state.hasRoot)
+         const _FeaturedApp(
+           'proot_debian',
