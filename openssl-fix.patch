@@ -142,7 +142,7 @@ index dd22d99..323fb41 100644
          val runScript = """
              # ── Disable AT-SPI accessibility bus ──
 diff --git a/app/lib/screens/apps/app_catalog_screen.dart b/app/lib/screens/apps/app_catalog_screen.dart
-index 85ccc87..b04a975 100644
+index 85ccc87..328cab2 100644
 --- a/app/lib/screens/apps/app_catalog_screen.dart
 +++ b/app/lib/screens/apps/app_catalog_screen.dart
 @@ -331,6 +331,16 @@ class _AppCatalogScreenState extends State<AppCatalogScreen> {
@@ -162,3 +162,31 @@ index 85ccc87..b04a975 100644
        if (!state.hasRoot)
          const _FeaturedApp(
            'proot_debian',
+@@ -359,6 +369,27 @@ class _AppCatalogScreenState extends State<AppCatalogScreen> {
+     return ListView(
+       padding: const EdgeInsets.fromLTRB(20, 12, 20, 32),
+       children: [
++        if (state.optionalInstallStatus.isNotEmpty)
++          Padding(
++            padding: const EdgeInsets.only(bottom: 16),
++            child: Column(
++              crossAxisAlignment: CrossAxisAlignment.stretch,
++              children: [
++                Text(state.optionalInstallStatus),
++                const SizedBox(height: 8),
++                if (state.installingOptionalApp != null)
++                  const LinearProgressIndicator(),
++                const SizedBox(height: 8),
++                Text(
++                  state.optionalInstallLog.length > 600
++                      ? state.optionalInstallLog
++                          .substring(state.optionalInstallLog.length - 600)
++                      : state.optionalInstallLog,
++                  style: const TextStyle(fontSize: 11, fontFamily: 'monospace'),
++                ),
++              ],
++            ),
++          ),
+         _heroCard(hero, itemFor(hero), installerFor(hero)),
+         const SizedBox(height: 26),
+         DroidSectionLabel('Popular apps'),
