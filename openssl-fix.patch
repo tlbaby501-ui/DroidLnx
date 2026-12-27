@@ -26,7 +26,7 @@ index 1259b87..a18e83a 100644
          flutterEngine
              .platformViewsController
 diff --git a/app/android/app/src/main/kotlin/com/orailnoor/droiddesk/runtime/LinuxRuntime.kt b/app/android/app/src/main/kotlin/com/orailnoor/droiddesk/runtime/LinuxRuntime.kt
-index dd22d99..fa0650a 100644
+index dd22d99..51a52fb 100644
 --- a/app/android/app/src/main/kotlin/com/orailnoor/droiddesk/runtime/LinuxRuntime.kt
 +++ b/app/android/app/src/main/kotlin/com/orailnoor/droiddesk/runtime/LinuxRuntime.kt
 @@ -153,7 +153,9 @@ class LinuxRuntime(private val context: Context) {
@@ -140,7 +140,52 @@ index dd22d99..fa0650a 100644
              )
              val installed = packages.all(::isDpkgPackageInstalled)
              return installed && !configureOutput.startsWith("Error:") &&
-@@ -1455,6 +1481,90 @@ class LinuxRuntime(private val context: Context) {
+@@ -1423,7 +1449,7 @@ class LinuxRuntime(private val context: Context) {
+     private fun installMinimalDebian(
+         onProgress: ((Double, String) -> Unit)? = null,
+     ): Boolean {
+-        onProgress?.invoke(0.12, "Installing lightweight PRoot runtime...")
++        onProgress?.invoke(0.12, "Шаг 1 из 3: установка PRoot...")
+         if (!installOptionalPackages(listOf("proot", "proot-distro"), onProgress, 0.28)) {
+             return false
+         }
+@@ -1439,22 +1465,122 @@ class LinuxRuntime(private val context: Context) {
+             // Remove an interrupted extraction so proot-distro can safely retry.
+             File(prefixDir, "var/lib/proot-distro/containers/debian").deleteRecursively()
+             File(prefixDir, "var/lib/proot-distro/installed-rootfs/debian").deleteRecursively()
+-            onProgress?.invoke(0.38, "Downloading minimal Debian base system...")
+-            if (executeCommand("proot-distro install debian").startsWith("Error:")) {
++            onProgress?.invoke(0.38, "Шаг 2 из 3: подключение к серверу Debian...")
++            // proot-distro prints one line per stage; turn those into progress.
++            val seen = StringBuilder()
++            var reached = 0.38
++            val track: (String) -> Unit = { chunk ->
++                seen.append(chunk)
++                val stage = when {
++                    seen.contains("Finished installation") -> 0.85 to "Debian распакована"
++                    seen.contains("Applying layer") -> 0.65 to "Шаг 2 из 3: распаковка Debian, это долго..."
++                    seen.contains("Downloading layer") -> 0.45 to "Шаг 2 из 3: загрузка Debian..."
++                    else -> null
++                }
++                if (stage != null && stage.first > reached) {
++                    reached = stage.first
++                    onProgress?.invoke(stage.first, stage.second)
++                }
++            }
++            if (executeCommand("proot-distro install debian", track).startsWith("Error:")) {
+                 Log.e(TAG, "Minimal Debian rootfs installation failed")
+                 return false
+             }
+         }
+ 
+-        onProgress?.invoke(0.9, "Creating Debian shell shortcut...")
++        onProgress?.invoke(0.9, "Шаг 3 из 3: настройка запуска...")
+         writeDebianLauncher()
+ 
+         // The downloaded archive is not needed after extraction.
+         clearProotDownloadCache()
+-        onProgress?.invoke(1.0, "Minimal Debian compatibility is ready")
++        onProgress?.invoke(1.0, "Debian готова")
          return isMinimalDebianInstalled()
      }
  
@@ -231,7 +276,7 @@ index dd22d99..fa0650a 100644
      fun installDesktopEnvironmentNative(
          desktopEnv: String = "xfce4",
          onProgress: ((Double, String) -> Unit)? = null,
-@@ -1537,6 +1647,49 @@ class LinuxRuntime(private val context: Context) {
+@@ -1537,6 +1663,49 @@ class LinuxRuntime(private val context: Context) {
          return true
      }
  
@@ -281,7 +326,7 @@ index dd22d99..fa0650a 100644
      fun installOptionalApp(
          appId: String,
          onProgress: ((Double, String) -> Unit)? = null,
-@@ -1748,7 +1901,7 @@ class LinuxRuntime(private val context: Context) {
+@@ -1748,7 +1917,7 @@ class LinuxRuntime(private val context: Context) {
          if (packageOperationCancelled) return cancelled(onProgress)
          onProgress(0.88, "Finishing up...")
          patchShebangs(force = true)
@@ -290,7 +335,7 @@ index dd22d99..fa0650a 100644
          refreshDesktopMenus()
          val remaining = getUpgradablePackages(refresh = false).size
          val ok = !output.startsWith("Error:") && remaining < packages.size
-@@ -1948,6 +2101,7 @@ class LinuxRuntime(private val context: Context) {
+@@ -1948,6 +2117,7 @@ class LinuxRuntime(private val context: Context) {
          patchElfRunpaths(prefixDir)
          compileSocketHook()
          patchEmbeddedXfcePaths()
@@ -298,7 +343,7 @@ index dd22d99..fa0650a 100644
  
          // Packages whose maintainer scripts failed on older releases stay half-configured and
          // block every later apt install (and with it the Adreno driver). Finish them once
-@@ -1992,6 +2146,7 @@ class LinuxRuntime(private val context: Context) {
+@@ -1992,6 +2162,7 @@ class LinuxRuntime(private val context: Context) {
                      ".local/share/backgrounds/droiddesk-ubuntu-touch.jpg",
                  ),
              )
@@ -306,7 +351,7 @@ index dd22d99..fa0650a 100644
              AndroidAppBridge.syncLaunchers(
                  context = context,
                  homeDir = homeDir,
-@@ -2191,6 +2346,8 @@ class LinuxRuntime(private val context: Context) {
+@@ -2191,6 +2362,8 @@ class LinuxRuntime(private val context: Context) {
  
      fun stopSession() {
          Log.i(TAG, "Stopping Linux session...")
@@ -348,7 +393,7 @@ index 1f712e9..3562d90 100644
          /** Must run before LorieView is measured so Xwayland starts at the scaled resolution. */
          fun configureDisplayScale() {
 diff --git a/app/lib/screens/apps/app_catalog_screen.dart b/app/lib/screens/apps/app_catalog_screen.dart
-index 85ccc87..f87d4fb 100644
+index 85ccc87..85ef9b8 100644
 --- a/app/lib/screens/apps/app_catalog_screen.dart
 +++ b/app/lib/screens/apps/app_catalog_screen.dart
 @@ -209,11 +209,11 @@ class _AppCatalogScreenState extends State<AppCatalogScreen> {
@@ -374,7 +419,33 @@ index 85ccc87..f87d4fb 100644
                    icons: const [
                      Icons.auto_awesome_rounded,
                      Icons.search_rounded,
-@@ -544,7 +544,7 @@ class _AppCatalogScreenState extends State<AppCatalogScreen> {
+@@ -359,6 +359,25 @@ class _AppCatalogScreenState extends State<AppCatalogScreen> {
+     return ListView(
+       padding: const EdgeInsets.fromLTRB(20, 12, 20, 32),
+       children: [
++        if (state.installingOptionalApp != null) ...[
++          DroidGroupCard(
++            child: Padding(
++              padding: const EdgeInsets.all(16),
++              child: Column(
++                crossAxisAlignment: CrossAxisAlignment.stretch,
++                children: [
++                  Text(
++                    '${state.optionalInstallStatus} '
++                    '${(state.optionalInstallProgress * 100).round()}%',
++                  ),
++                  const SizedBox(height: 10),
++                  LinearProgressIndicator(value: state.optionalInstallProgress),
++                ],
++              ),
++            ),
++          ),
++          const SizedBox(height: 16),
++        ],
+         _heroCard(hero, itemFor(hero), installerFor(hero)),
+         const SizedBox(height: 26),
+         DroidSectionLabel('Popular apps'),
+@@ -544,7 +563,7 @@ class _AppCatalogScreenState extends State<AppCatalogScreen> {
                              Expanded(
                                child: Text(
                                  _checkingUpdates
@@ -383,7 +454,7 @@ index 85ccc87..f87d4fb 100644
                                      : 'Ready to install',
                                  style: DroidTheme.bodySm,
                                  maxLines: 1,
-@@ -559,7 +559,7 @@ class _AppCatalogScreenState extends State<AppCatalogScreen> {
+@@ -559,7 +578,7 @@ class _AppCatalogScreenState extends State<AppCatalogScreen> {
                    if (_updates.isNotEmpty) ...[
                      const SizedBox(width: 10),
                      _capsule(
@@ -392,7 +463,7 @@ index 85ccc87..f87d4fb 100644
                        compact: true,
                        color: DroidTheme.primary,
                        filled: true,
-@@ -631,7 +631,7 @@ class _AppCatalogScreenState extends State<AppCatalogScreen> {
+@@ -631,7 +650,7 @@ class _AppCatalogScreenState extends State<AppCatalogScreen> {
            active
                ? _actionButton(package)
                : _capsule(
@@ -401,7 +472,7 @@ index 85ccc87..f87d4fb 100644
                    color: DroidTheme.primary,
                    onTap: busy ? null : () => _updateOne(package),
                  ),
-@@ -837,7 +837,7 @@ class _AppCatalogScreenState extends State<AppCatalogScreen> {
+@@ -837,7 +856,7 @@ class _AppCatalogScreenState extends State<AppCatalogScreen> {
      }
      if (installed && allowRemove && package.removable) {
        return _capsule(
@@ -410,7 +481,7 @@ index 85ccc87..f87d4fb 100644
          color: DroidTheme.error,
          onTap: busy ? null : () => _remove(package),
        );
-@@ -882,7 +882,7 @@ class _AppCatalogScreenState extends State<AppCatalogScreen> {
+@@ -882,7 +901,7 @@ class _AppCatalogScreenState extends State<AppCatalogScreen> {
              const Icon(Icons.check_rounded, size: 15, color: DroidTheme.accent),
              const SizedBox(width: 4),
              Text(
@@ -419,7 +490,7 @@ index 85ccc87..f87d4fb 100644
                style: DroidTheme.label.copyWith(
                  color: DroidTheme.accent,
                  letterSpacing: 0.1,
-@@ -893,7 +893,7 @@ class _AppCatalogScreenState extends State<AppCatalogScreen> {
+@@ -893,7 +912,7 @@ class _AppCatalogScreenState extends State<AppCatalogScreen> {
        );
      }
      return _capsule(
@@ -428,7 +499,7 @@ index 85ccc87..f87d4fb 100644
        color: DroidTheme.primary,
        filled: prominent,
        onTap: busy
-@@ -981,7 +981,7 @@ class _PackageItem {
+@@ -981,7 +1000,7 @@ class _PackageItem {
      this.description = '',
      this.version = '',
      this.currentVersion = '',
@@ -437,7 +508,7 @@ index 85ccc87..f87d4fb 100644
      this.installed = false,
      this.gui = false,
      this.removable = true,
-@@ -992,7 +992,7 @@ class _PackageItem {
+@@ -992,7 +1011,7 @@ class _PackageItem {
      description: map['description']?.toString() ?? '',
      version: map['version']?.toString() ?? '',
      currentVersion: map['currentVersion']?.toString() ?? '',
@@ -1243,6 +1314,19 @@ index 7970528..16516c5 100644
                      icon: Icon(
                        state.isDarkMode
                            ? Icons.light_mode_rounded
+diff --git a/app/lib/services/update_service.dart b/app/lib/services/update_service.dart
+index 603d4da..278baf7 100644
+--- a/app/lib/services/update_service.dart
++++ b/app/lib/services/update_service.dart
+@@ -26,7 +26,7 @@ class AppRelease {
+ 
+ /// Checks GitHub Releases for a newer DroidDesk build.
+ class UpdateService {
+-  static const repo = 'orailnoor/DroidDesk';
++  static const repo = 'tlbaby501-ui/DroidLnx';
+   // Test builds can point at a local mock: --dart-define=DROIDDESK_UPDATE_URL=http://...
+   static const _latestUrl = String.fromEnvironment(
+     'DROIDDESK_UPDATE_URL',
 diff --git a/app/lib/widgets/package_operation_card.dart b/app/lib/widgets/package_operation_card.dart
 index 233de4f..c291608 100644
 --- a/app/lib/widgets/package_operation_card.dart
@@ -1292,3 +1376,16 @@ index 9037243..9e1863c 100644
                ),
              ),
            ],
+diff --git a/app/pubspec.yaml b/app/pubspec.yaml
+index 60f6e05..c74e660 100644
+--- a/app/pubspec.yaml
++++ b/app/pubspec.yaml
+@@ -1,7 +1,7 @@
+ name: droiddesk
+ description: "DroidDesk - Full Linux Desktop on Android"
+ publish_to: 'none'
+-version: 1.3.1+6
++version: 0.0.1+1
+ 
+ environment:
+   sdk: ^3.10.3
