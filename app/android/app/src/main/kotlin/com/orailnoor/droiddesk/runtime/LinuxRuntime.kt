@@ -1091,6 +1091,9 @@ class LinuxRuntime(private val context: Context) {
         env["COLORTERM"] = "truecolor"
         env["LANG"] = "en_US.UTF-8"
 
+        // GLib has the com.termux path of this helper compiled in.
+        env["GIO_LAUNCH_DESKTOP"] = "${prefixDir.absolutePath}/libexec/gio-launch-desktop"
+
         env["DISPLAY"] = ":0"
         env["XDG_RUNTIME_DIR"] = tmpDir.absolutePath
 
@@ -1458,6 +1461,112 @@ class LinuxRuntime(private val context: Context) {
     fun installDesktopEnvironmentNative(
         desktopEnv: String = "xfce4",
         onProgress: ((Double, String) -> Unit)? = null,
+    ): Boolean {
+        val ok = installDesktopOnly(desktopEnv) { p, status ->
+            onProgress?.invoke(if (p < 0) p else p * 0.75, status)
+        }
+        if (!ok) return false
+        // The Debian layer is optional: a failure here must not break the desktop.
+        val debian = installMinimalDebian { p, status ->
+            onProgress?.invoke(0.75 + p * 0.15, status)
+        }
+        if (debian) {
+            writeDebianIntegration()
+            onProgress?.invoke(0.92, "Installing OpenCode in Debian...")
+            val script = "set -o pipefail; apt-get update && apt-get install -y curl ca-certificates" +
+                " && curl -fsSL https://opencode.ai/install | bash"
+            if (executeCommand("debian-run bash -c '$script'").startsWith("Error:")) {
+                Log.w(TAG, "OpenCode installation failed")
+            }
+        }
+        onProgress?.invoke(1.0, if (debian) "Desktop is ready" else "Desktop ready, Debian setup failed")
+        return true
+    }
+
+    private fun writeScript(name: String, body: String) {
+        val file = File(binDir, name)
+        file.writeText("#!${File(binDir, "bash").absolutePath}\n" + body.trimIndent() + "\n")
+        file.setExecutable(true, false)
+    }
+
+    /** Command wrappers that expose Debian applications in the native desktop menu. */
+    private fun writeDebianIntegration() {
+        val prefix = prefixDir.absolutePath
+        val home = homeDir.absolutePath
+        val tmp = tmpDir.absolutePath
+        val d = "$"
+
+        writeScript("debian-run", """
+            export PROOT_TMP_DIR="$tmp/proot"
+            mkdir -p "$tmp/proot" "$home/projects"
+            exec "$prefix/bin/proot-distro" login debian \
+                --bind "$tmp:/tmp" --bind "$home/projects:/root/projects" -- \
+                env DISPLAY="$d{DISPLAY:-:0}" TERM="$d{TERM:-xterm-256color}" "$d@"
+        """)
+
+        writeScript("debian-opencode", """
+            exec "$prefix/bin/debian-run" bash -c 'cd /root/projects; /root/.opencode/bin/opencode; exec bash'
+        """)
+
+        writeScript("debian-sync", """
+            root="$prefix/var/lib/proot-distro/containers/debian/rootfs"
+            [ -d "${d}root" ] || root="$prefix/var/lib/proot-distro/installed-rootfs/debian"
+            out="$home/.local/share/applications"
+            sync_once() {
+                mkdir -p "${d}out"
+                seen=" "
+                for f in "${d}root"/usr/share/applications/*.desktop "${d}root"/usr/local/share/applications/*.desktop; do
+                    [ -f "${d}f" ] || continue
+                    grep -q '^NoDisplay=true' "${d}f" && continue
+                    name="debian-${d}{f##*/}"
+                    seen="${d}seen${d}name "
+                    icon=${d}(sed -n 's/^Icon=//p' "${d}f" | head -n1)
+                    path=${d}(find "${d}root/usr/share/pixmaps" "${d}root/usr/share/icons/hicolor" \
+                        \( -name "${d}icon.png" -o -name "${d}icon.svg" \) 2>/dev/null | head -n1)
+                    awk -v run="$prefix/bin/debian-run " -v icon="${d}path" '
+                        /^\[/ { on = (${d}0 == "[Desktop Entry]") }
+                        !on || /^(TryExec|DBusActivatable)=/ { next }
+                        /^Exec=/ { sub(/^Exec=/, ""); gsub(/ ?%[a-zA-Z]/, ""); print "Exec=" run ${d}0; next }
+                        /^Icon=/ && icon != "" { print "Icon=" icon; next }
+                        { print }
+                    ' "${d}f" > "${d}out/.${d}name.tmp"
+                    mv "${d}out/.${d}name.tmp" "${d}out/${d}name"
+                done
+                for f in "${d}out"/debian-*.desktop; do
+                    [[ "${d}seen" == *" ${d}{f##*/} "* ]] || rm -f "${d}f"
+                done
+                if [ -x "${d}root/root/.opencode/bin/opencode" ]; then
+                    printf '%s\n' '[Desktop Entry]' 'Type=Application' 'Name=OpenCode' \
+                        'Exec=$prefix/bin/xfce4-terminal --disable-server -x $prefix/bin/debian-opencode' \
+                        'Icon=utilities-terminal' 'Terminal=false' 'Categories=Development;' \
+                        > "${d}out/droiddesk-opencode.desktop"
+                fi
+            }
+            sync_once
+            while [ "${d}1" = "--watch" ]; do sleep 30; sync_once; done
+        """)
+    }
+
+    private var debianWatcher: Process? = null
+
+    private fun startDebianSync() {
+        if (!isMinimalDebianInstalled() || debianWatcher?.isAlive == true) return
+        writeDebianIntegration()
+        debianWatcher = runCatching {
+            ProcessBuilder(File(binDir, "bash").absolutePath, File(binDir, "debian-sync").absolutePath, "--watch")
+                .redirectErrorStream(true)
+                .redirectOutput(File(tmpDir, "debian-sync.log"))
+                .also {
+                    it.environment().clear()
+                    it.environment().putAll(getTermuxEnv())
+                }
+                .start()
+        }.onFailure { Log.w(TAG, "Debian menu sync did not start", it) }.getOrNull()
+    }
+
+    private fun installDesktopOnly(
+        desktopEnv: String,
+        onProgress: ((Double, String) -> Unit)?,
     ): Boolean {
         val selectedDesktop = normalizedDesktop(desktopEnv)
         val marker = File(prefixDir, DE_MARKER)
@@ -1948,6 +2057,7 @@ class LinuxRuntime(private val context: Context) {
         patchElfRunpaths(prefixDir)
         compileSocketHook()
         patchEmbeddedXfcePaths()
+        startDebianSync()
 
         // Packages whose maintainer scripts failed on older releases stay half-configured and
         // block every later apt install (and with it the Adreno driver). Finish them once
@@ -2191,6 +2301,8 @@ class LinuxRuntime(private val context: Context) {
 
     fun stopSession() {
         Log.i(TAG, "Stopping Linux session...")
+        debianWatcher?.destroy()
+        debianWatcher = null
         sessionProcess?.let {
             it.destroyForcibly()
             it.waitFor()
