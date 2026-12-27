@@ -1,11 +1,90 @@
 diff --git a/app/android/app/src/main/kotlin/com/orailnoor/droiddesk/MainActivity.kt b/app/android/app/src/main/kotlin/com/orailnoor/droiddesk/MainActivity.kt
-index 1259b87..a18e83a 100644
+index 1259b87..4f8d7b8 100644
 --- a/app/android/app/src/main/kotlin/com/orailnoor/droiddesk/MainActivity.kt
 +++ b/app/android/app/src/main/kotlin/com/orailnoor/droiddesk/MainActivity.kt
-@@ -275,6 +275,22 @@ class MainActivity : FlutterActivity() {
+@@ -273,8 +273,101 @@ class MainActivity : FlutterActivity() {
+         }
+     }
  
++    private val PICK_DEB = 4711
++    private var pendingDebResult: MethodChannel.Result? = null
++
++    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
++        if (requestCode != PICK_DEB) {
++            super.onActivityResult(requestCode, resultCode, data)
++            return
++        }
++        val result = pendingDebResult ?: return
++        pendingDebResult = null
++        val uri = data?.data
++        if (resultCode != RESULT_OK || uri == null) {
++            result.success(null)
++            return
++        }
++        thread(name = "debian-deb") {
++            val info = runCatching {
++                val target = linuxRuntime.debianPackageFile()
++                contentResolver.openInputStream(uri)!!.use { input ->
++                    target.outputStream().use { input.copyTo(it) }
++                }
++                com.orailnoor.droiddesk.runtime.DebianPackages.inspectDeb(linuxRuntime)
++            }
++            runOnUiThread {
++                info.fold(
++                    { result.success(it) },
++                    { result.error("debian", it.message, null) },
++                )
++            }
++        }
++    }
++
      override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
          super.configureFlutterEngine(flutterEngine)
++        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "droiddesk/debian")
++            .setMethodCallHandler { call, result ->
++                val packages = com.orailnoor.droiddesk.runtime.DebianPackages
++                when (call.method) {
++                    "state" -> result.success(packages.state())
++                    "pickDeb" -> {
++                        if (packages.busy || pendingDebResult != null) {
++                            result.error("debian", "Дождитесь окончания текущей операции", null)
++                        } else {
++                            pendingDebResult = result
++                            val intent = Intent(Intent.ACTION_OPEN_DOCUMENT)
++                                .addCategory(Intent.CATEGORY_OPENABLE)
++                                .setType("*/*")
++                            runCatching { startActivityForResult(intent, PICK_DEB) }.onFailure {
++                                pendingDebResult = null
++                                result.error("debian", "Не найден файловый менеджер", null)
++                            }
++                        }
++                    }
++                    "search" -> {
++                        val query = call.argument<String>("query") ?: ""
++                        thread(name = "debian-search") {
++                            val found = runCatching { packages.search(linuxRuntime, query) }
++                            runOnUiThread {
++                                found.fold(
++                                    { result.success(it) },
++                                    { result.error("debian", it.message, null) },
++                                )
++                            }
++                        }
++                    }
++                    "start" -> {
++                        val action = call.argument<String>("action") ?: ""
++                        val name = call.argument<String>("name") ?: ""
++                        val accepted = packages.begin(action, name)
++                        if (accepted) {
++                            installThread("debian-apt") {
++                                packages.execute(linuxRuntime, action, name)
++                            }
++                        }
++                        result.success(accepted)
++                    }
++                    else -> result.notImplemented()
++                }
++            }
 +        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "droiddesk/ui")
 +            .setMethodCallHandler { call, result ->
 +                val ui = getSharedPreferences("droiddesk_ui", MODE_PRIVATE)
@@ -25,8 +104,200 @@ index 1259b87..a18e83a 100644
  
          flutterEngine
              .platformViewsController
+diff --git a/app/android/app/src/main/kotlin/com/orailnoor/droiddesk/runtime/AndroidAppBridge.kt b/app/android/app/src/main/kotlin/com/orailnoor/droiddesk/runtime/AndroidAppBridge.kt
+index b4c5365..093cfff 100644
+--- a/app/android/app/src/main/kotlin/com/orailnoor/droiddesk/runtime/AndroidAppBridge.kt
++++ b/app/android/app/src/main/kotlin/com/orailnoor/droiddesk/runtime/AndroidAppBridge.kt
+@@ -132,7 +132,7 @@ object AndroidAppBridge {
+                 Exec=$pythonPath $launcherPath $packageName
+                 Icon=$icon
+                 Terminal=false
+-                Categories=Utility;
++                Categories=X-DroidDesk-Android;
+                 StartupNotify=false
+                 """.trimIndent() + "\n",
+             )
+diff --git a/app/android/app/src/main/kotlin/com/orailnoor/droiddesk/runtime/DebianPackages.kt b/app/android/app/src/main/kotlin/com/orailnoor/droiddesk/runtime/DebianPackages.kt
+new file mode 100644
+index 0000000..9eb6a33
+--- /dev/null
++++ b/app/android/app/src/main/kotlin/com/orailnoor/droiddesk/runtime/DebianPackages.kt
+@@ -0,0 +1,173 @@
++package com.orailnoor.droiddesk.runtime
++
++/** apt inside the Debian layer: search, install and remove, with pollable progress. */
++object DebianPackages {
++    private val namePattern = Regex("^[a-z0-9][a-z0-9+.-]+$")
++
++    @Volatile private var running = false
++    @Volatile private var progress = 0.0
++    @Volatile private var status = ""
++    @Volatile private var error: String? = null
++
++    fun state(): Map<String, Any?> =
++        mapOf("running" to running, "progress" to progress, "status" to status, "error" to error)
++
++    /** Runs a command in Debian. Arguments are passed as they are, never through a shell. */
++    private fun run(
++        runtime: LinuxRuntime,
++        args: List<String>,
++        onLine: ((String) -> Unit)? = null,
++    ): Pair<Int, String> {
++        val process = ProcessBuilder(runtime.debianCommand(args))
++            .redirectErrorStream(true)
++            .also {
++                it.environment().clear()
++                it.environment().putAll(runtime.debianEnvironment())
++            }
++            .start()
++        process.outputStream.close()
++        val output = StringBuilder()
++        process.inputStream.bufferedReader().forEachLine { line ->
++            output.appendLine(line)
++            onLine?.invoke(line)
++        }
++        return process.waitFor() to output.toString()
++    }
++
++    fun search(runtime: LinuxRuntime, query: String): List<Map<String, Any>> {
++        val q = query.trim().lowercase()
++        if (q.length < 2 || !Regex("^[a-z0-9+.-]+$").matches(q)) return emptyList()
++        check(runtime.prepareDebian()) { "Сначала установите Debian" }
++        // apt-cache treats the query as a regular expression.
++        val pattern = q.replace(".", "\\.").replace("+", "\\+")
++        val found = run(runtime, listOf("apt-cache", "search", "--names-only", pattern)).second
++            .lineSequence()
++            .mapNotNull { line ->
++                val parts = line.split(" - ", limit = 2)
++                if (parts.size == 2 && namePattern.matches(parts[0])) parts[0] to parts[1] else null
++            }
++            .sortedWith(
++                compareBy<Pair<String, String>>(
++                    { it.first != q },
++                    { it.first.startsWith("lib") },
++                    { !it.first.startsWith(q) },
++                    { it.first },
++                ),
++            )
++            .take(60)
++            .toList()
++        if (found.isEmpty()) return emptyList()
++
++        val names = found.map { it.first }
++        val installed = run(
++            runtime,
++            listOf("dpkg-query", "-W", "-f=\${Package}\\t\${db:Status-Status}\\n"),
++        ).second.lineSequence()
++            .filter { it.endsWith("\tinstalled") }
++            .map { it.substringBefore('\t') }
++            .toSet()
++        val sizes = mutableMapOf<String, Long>()
++        var current = ""
++        run(runtime, listOf("apt-cache", "show", "--no-all-versions") + names).second
++            .lineSequence()
++            .forEach { line ->
++                if (line.startsWith("Package: ")) current = line.substring(9).trim()
++                if (line.startsWith("Installed-Size: ")) {
++                    sizes[current] = line.substring(16).trim().toLongOrNull() ?: 0L
++                }
++            }
++        return found.map { (name, description) ->
++            mapOf(
++                "name" to name,
++                "description" to description,
++                "sizeKb" to (sizes[name] ?: 0L),
++                "installed" to (name in installed),
++            )
++        }
++    }
++
++    val busy: Boolean get() = running
++
++    /** Reads the control fields of the .deb copied to the shared tmp directory. */
++    fun inspectDeb(runtime: LinuxRuntime): Map<String, String> {
++        check(runtime.prepareDebian()) { "Сначала установите Debian" }
++        val (code, output) = run(
++            runtime,
++            listOf("dpkg-deb", "-f", "/tmp/droiddesk.deb", "Package", "Version", "Architecture", "Description"),
++        )
++        val fields = output.lineSequence()
++            .filter { !it.startsWith(" ") && ": " in it }
++            .associate { it.substringBefore(": ") to it.substringAfter(": ").trim() }
++        val arch = fields["Architecture"]
++        check(code == 0 && arch != null && fields["Package"] != null) { "Это не .deb пакет" }
++        check(arch == "arm64" || arch == "all") {
++            "Пакет собран для $arch, а нужен arm64. Скачайте версию для ARM64."
++        }
++        return mapOf(
++            "name" to fields.getValue("Package"),
++            "version" to (fields["Version"] ?: ""),
++            "arch" to arch,
++            "description" to (fields["Description"] ?: ""),
++        )
++    }
++
++    /** action is "install", "installFile", "remove" or "update". Returns false if it could not start. */
++    @Synchronized
++    fun begin(action: String, name: String): Boolean {
++        if (running) return false
++        if ((action == "install" || action == "remove") && !namePattern.matches(name)) return false
++        if (action !in setOf("install", "installFile", "remove", "update")) return false
++        running = true
++        progress = 0.0
++        status = "Подготовка..."
++        error = null
++        return true
++    }
++
++    /** Call on a background thread after [begin] returned true. */
++    fun execute(runtime: LinuxRuntime, action: String, name: String) {
++        try {
++            check(runtime.prepareDebian()) { "Сначала установите Debian" }
++            val args = mutableListOf(
++                "/usr/bin/env", "DEBIAN_FRONTEND=noninteractive",
++                "apt-get", "-y", "-o", "APT::Status-Fd=1",
++                if (action == "installFile") "install" else action,
++            )
++            when (action) {
++                "installFile" -> args.add("/tmp/droiddesk.deb")
++                "install", "remove" -> args.add(name)
++            }
++            val (code, output) = run(runtime, args) { line -> track(line) }
++            if (code != 0) {
++                error = output.lineSequence().filter { it.startsWith("E:") }
++                    .joinToString("\n")
++                    .ifEmpty { output.takeLast(400) }
++            } else {
++                progress = 1.0
++                status = "Готово"
++                runtime.syncDebianMenu()
++            }
++        } catch (e: Exception) {
++            error = e.message ?: "Неизвестная ошибка"
++        } finally {
++            running = false
++        }
++    }
++
++    /** apt status lines look like "dlstatus:1:45.2:..." and "pmstatus:name:60.0:...". */
++    private fun track(line: String) {
++        val parts = line.split(':')
++        if (parts.size < 3) return
++        val percent = parts[2].toDoubleOrNull() ?: return
++        when (parts[0]) {
++            "dlstatus" -> {
++                progress = percent / 200.0
++                status = "Загрузка..."
++            }
++            "pmstatus" -> {
++                progress = 0.5 + percent / 200.0
++                status = "Установка и настройка..."
++            }
++        }
++    }
++}
 diff --git a/app/android/app/src/main/kotlin/com/orailnoor/droiddesk/runtime/LinuxRuntime.kt b/app/android/app/src/main/kotlin/com/orailnoor/droiddesk/runtime/LinuxRuntime.kt
-index dd22d99..51a52fb 100644
+index dd22d99..52dd0e4 100644
 --- a/app/android/app/src/main/kotlin/com/orailnoor/droiddesk/runtime/LinuxRuntime.kt
 +++ b/app/android/app/src/main/kotlin/com/orailnoor/droiddesk/runtime/LinuxRuntime.kt
 @@ -153,7 +153,9 @@ class LinuxRuntime(private val context: Context) {
@@ -149,7 +420,7 @@ index dd22d99..51a52fb 100644
          if (!installOptionalPackages(listOf("proot", "proot-distro"), onProgress, 0.28)) {
              return false
          }
-@@ -1439,22 +1465,122 @@ class LinuxRuntime(private val context: Context) {
+@@ -1439,22 +1465,217 @@ class LinuxRuntime(private val context: Context) {
              // Remove an interrupted extraction so proot-distro can safely retry.
              File(prefixDir, "var/lib/proot-distro/containers/debian").deleteRecursively()
              File(prefixDir, "var/lib/proot-distro/installed-rootfs/debian").deleteRecursively()
@@ -235,6 +506,7 @@ index dd22d99..51a52fb 100644
 +                    awk -v run="$prefix/bin/debian-run " -v icon="${d}path" '
 +                        /^\[/ { on = (${d}0 == "[Desktop Entry]") }
 +                        !on || /^(TryExec|DBusActivatable)=/ { next }
++                        /^Name(\[[^]]*\])?=/ { print ${d}0 " (Debian)"; next }
 +                        /^Exec=/ { sub(/^Exec=/, ""); gsub(/ ?%[a-zA-Z]/, ""); print "Exec=" run ${d}0; next }
 +                        /^Icon=/ && icon != "" { print "Icon=" icon; next }
 +                        { print }
@@ -254,6 +526,100 @@ index dd22d99..51a52fb 100644
 +            sync_once
 +            while [ "${d}1" = "--watch" ]; do sleep 30; sync_once; done
 +        """)
++    }
++
++    /** Menu with separate Linux and Android sections. A menu edited by the user is kept. */
++    private fun writeApplicationMenu() {
++        val marker = "<!-- droiddesk-menu -->"
++        val menu = File(homeDir, ".config/menus/xfce-applications.menu")
++        if (menu.exists() && !menu.readText().contains(marker)) return
++        val dirs = File(homeDir, ".local/share/desktop-directories").apply { mkdirs() }
++        listOf(
++            Triple("linux", "Linux", "applications-other"),
++            Triple("android", "Android", "phone"),
++            Triple("settings", "Настройки", "preferences-system"),
++        ).forEach { (id, name, icon) ->
++            File(dirs, "droiddesk-$id.directory")
++                .writeText("[Desktop Entry]\nType=Directory\nName=$name\nIcon=$icon\n")
++        }
++        val roots = listOf(
++            "xfce4-terminal-emulator.desktop",
++            "xfce4-file-manager.desktop",
++            "xfce4-web-browser.desktop",
++        )
++        val rootItems = roots.joinToString("") { "<Filename>$it</Filename>" }
++        menu.parentFile?.mkdirs()
++        menu.writeText(
++            """
++            <!DOCTYPE Menu PUBLIC "-//freedesktop//DTD Menu 1.0//EN"
++              "http://www.freedesktop.org/standards/menu-spec/menu-1.0.dtd">
++            $marker
++            <Menu>
++              <Name>Xfce</Name>
++              <AppDir>${prefixDir.absolutePath}/share/applications</AppDir>
++              <DefaultAppDirs/>
++              <DefaultDirectoryDirs/>
++              <Include>$rootItems<Filename>xfce4-session-logout.desktop</Filename></Include>
++              <Layout>
++                $rootItems
++                <Separator/>
++                <Menuname>Linux</Menuname>
++                <Menuname>Android</Menuname>
++                <Menuname>Settings</Menuname>
++                <Separator/>
++                <Filename>xfce4-session-logout.desktop</Filename>
++              </Layout>
++              <Menu>
++                <Name>Linux</Name>
++                <Directory>droiddesk-linux.directory</Directory>
++                <Include><All/></Include>
++                <Exclude>
++                  <Category>X-DroidDesk-Android</Category>
++                  <Category>Settings</Category>
++                  $rootItems
++                  <Filename>xfce4-session-logout.desktop</Filename>
++                </Exclude>
++              </Menu>
++              <Menu>
++                <Name>Android</Name>
++                <Directory>droiddesk-android.directory</Directory>
++                <Include><Category>X-DroidDesk-Android</Category></Include>
++              </Menu>
++              <Menu>
++                <Name>Settings</Name>
++                <Directory>droiddesk-settings.directory</Directory>
++                <Include><Category>Settings</Category></Include>
++              </Menu>
++            </Menu>
++            """.trimIndent() + "\n",
++        )
++    }
++
++    /** Writes the Debian wrappers; false when Debian is not installed. */
++    fun prepareDebian(): Boolean {
++        if (!isMinimalDebianInstalled()) return false
++        writeDebianIntegration()
++        return true
++    }
++
++    fun debianCommand(args: List<String>): List<String> =
++        listOf(File(binDir, "debian-run").absolutePath) + args
++
++    fun debianEnvironment(): Map<String, String> = getTermuxEnv()
++
++    /** A chosen .deb is copied here; the tmp directory is /tmp inside Debian. */
++    fun debianPackageFile(): File = File(tmpDir.apply { mkdirs() }, "droiddesk.deb")
++
++    fun syncDebianMenu() {
++        runCatching {
++            ProcessBuilder(File(binDir, "bash").absolutePath, File(binDir, "debian-sync").absolutePath)
++                .also {
++                    it.environment().clear()
++                    it.environment().putAll(getTermuxEnv())
++                }
++                .start()
++                .waitFor()
++        }.onFailure { Log.w(TAG, "Debian menu sync failed", it) }
 +    }
 +
 +    private var debianWatcher: Process? = null
@@ -276,7 +642,7 @@ index dd22d99..51a52fb 100644
      fun installDesktopEnvironmentNative(
          desktopEnv: String = "xfce4",
          onProgress: ((Double, String) -> Unit)? = null,
-@@ -1537,6 +1663,49 @@ class LinuxRuntime(private val context: Context) {
+@@ -1537,6 +1758,49 @@ class LinuxRuntime(private val context: Context) {
          return true
      }
  
@@ -326,7 +692,7 @@ index dd22d99..51a52fb 100644
      fun installOptionalApp(
          appId: String,
          onProgress: ((Double, String) -> Unit)? = null,
-@@ -1748,7 +1917,7 @@ class LinuxRuntime(private val context: Context) {
+@@ -1748,7 +2012,7 @@ class LinuxRuntime(private val context: Context) {
          if (packageOperationCancelled) return cancelled(onProgress)
          onProgress(0.88, "Finishing up...")
          patchShebangs(force = true)
@@ -335,15 +701,16 @@ index dd22d99..51a52fb 100644
          refreshDesktopMenus()
          val remaining = getUpgradablePackages(refresh = false).size
          val ok = !output.startsWith("Error:") && remaining < packages.size
-@@ -1948,6 +2117,7 @@ class LinuxRuntime(private val context: Context) {
+@@ -1948,6 +2212,8 @@ class LinuxRuntime(private val context: Context) {
          patchElfRunpaths(prefixDir)
          compileSocketHook()
          patchEmbeddedXfcePaths()
++        writeApplicationMenu()
 +        startDebianSync()
  
          // Packages whose maintainer scripts failed on older releases stay half-configured and
          // block every later apt install (and with it the Adreno driver). Finish them once
-@@ -1992,6 +2162,7 @@ class LinuxRuntime(private val context: Context) {
+@@ -1992,6 +2258,7 @@ class LinuxRuntime(private val context: Context) {
                      ".local/share/backgrounds/droiddesk-ubuntu-touch.jpg",
                  ),
              )
@@ -351,7 +718,7 @@ index dd22d99..51a52fb 100644
              AndroidAppBridge.syncLaunchers(
                  context = context,
                  homeDir = homeDir,
-@@ -2191,6 +2362,8 @@ class LinuxRuntime(private val context: Context) {
+@@ -2191,6 +2458,8 @@ class LinuxRuntime(private val context: Context) {
  
      fun stopSession() {
          Log.i(TAG, "Stopping Linux session...")
@@ -393,10 +760,16 @@ index 1f712e9..3562d90 100644
          /** Must run before LorieView is measured so Xwayland starts at the scaled resolution. */
          fun configureDisplayScale() {
 diff --git a/app/lib/screens/apps/app_catalog_screen.dart b/app/lib/screens/apps/app_catalog_screen.dart
-index 85ccc87..85ef9b8 100644
+index 85ccc87..bdddf55 100644
 --- a/app/lib/screens/apps/app_catalog_screen.dart
 +++ b/app/lib/screens/apps/app_catalog_screen.dart
-@@ -209,11 +209,11 @@ class _AppCatalogScreenState extends State<AppCatalogScreen> {
+@@ -1,4 +1,5 @@
+ import 'dart:async';
++import 'package:droiddesk/screens/apps/debian_packages_screen.dart';
+ 
+ import 'package:droiddesk/services/platform_bridge.dart';
+ import 'package:droiddesk/state/app_state.dart';
+@@ -209,11 +210,11 @@ class _AppCatalogScreenState extends State<AppCatalogScreen> {
          actions: [
            TextButton(
              onPressed: () => Navigator.pop(context, false),
@@ -410,7 +783,7 @@ index 85ccc87..85ef9b8 100644
            ),
          ],
        ),
-@@ -291,7 +291,7 @@ class _AppCatalogScreenState extends State<AppCatalogScreen> {
+@@ -291,7 +292,7 @@ class _AppCatalogScreenState extends State<AppCatalogScreen> {
                Padding(
                  padding: const EdgeInsets.fromLTRB(20, 20, 20, 8),
                  child: DroidSegmentedTabs(
@@ -419,7 +792,7 @@ index 85ccc87..85ef9b8 100644
                    icons: const [
                      Icons.auto_awesome_rounded,
                      Icons.search_rounded,
-@@ -359,6 +359,25 @@ class _AppCatalogScreenState extends State<AppCatalogScreen> {
+@@ -359,6 +360,41 @@ class _AppCatalogScreenState extends State<AppCatalogScreen> {
      return ListView(
        padding: const EdgeInsets.fromLTRB(20, 12, 20, 32),
        children: [
@@ -442,10 +815,26 @@ index 85ccc87..85ef9b8 100644
 +          ),
 +          const SizedBox(height: 16),
 +        ],
++        if (!state.hasRoot) ...[
++          DroidGroupCard(
++            child: ListTile(
++              leading: const Icon(Icons.search),
++              title: const Text('Все программы Debian'),
++              subtitle: const Text('Поиск по репозиторию и установка'),
++              trailing: const Icon(Icons.chevron_right),
++              onTap: () => Navigator.of(context).push(
++                MaterialPageRoute<void>(
++                  builder: (_) => const DebianPackagesScreen(),
++                ),
++              ),
++            ),
++          ),
++          const SizedBox(height: 16),
++        ],
          _heroCard(hero, itemFor(hero), installerFor(hero)),
          const SizedBox(height: 26),
          DroidSectionLabel('Popular apps'),
-@@ -544,7 +563,7 @@ class _AppCatalogScreenState extends State<AppCatalogScreen> {
+@@ -544,7 +580,7 @@ class _AppCatalogScreenState extends State<AppCatalogScreen> {
                              Expanded(
                                child: Text(
                                  _checkingUpdates
@@ -454,7 +843,7 @@ index 85ccc87..85ef9b8 100644
                                      : 'Ready to install',
                                  style: DroidTheme.bodySm,
                                  maxLines: 1,
-@@ -559,7 +578,7 @@ class _AppCatalogScreenState extends State<AppCatalogScreen> {
+@@ -559,7 +595,7 @@ class _AppCatalogScreenState extends State<AppCatalogScreen> {
                    if (_updates.isNotEmpty) ...[
                      const SizedBox(width: 10),
                      _capsule(
@@ -463,7 +852,7 @@ index 85ccc87..85ef9b8 100644
                        compact: true,
                        color: DroidTheme.primary,
                        filled: true,
-@@ -631,7 +650,7 @@ class _AppCatalogScreenState extends State<AppCatalogScreen> {
+@@ -631,7 +667,7 @@ class _AppCatalogScreenState extends State<AppCatalogScreen> {
            active
                ? _actionButton(package)
                : _capsule(
@@ -472,7 +861,7 @@ index 85ccc87..85ef9b8 100644
                    color: DroidTheme.primary,
                    onTap: busy ? null : () => _updateOne(package),
                  ),
-@@ -837,7 +856,7 @@ class _AppCatalogScreenState extends State<AppCatalogScreen> {
+@@ -837,7 +873,7 @@ class _AppCatalogScreenState extends State<AppCatalogScreen> {
      }
      if (installed && allowRemove && package.removable) {
        return _capsule(
@@ -481,7 +870,7 @@ index 85ccc87..85ef9b8 100644
          color: DroidTheme.error,
          onTap: busy ? null : () => _remove(package),
        );
-@@ -882,7 +901,7 @@ class _AppCatalogScreenState extends State<AppCatalogScreen> {
+@@ -882,7 +918,7 @@ class _AppCatalogScreenState extends State<AppCatalogScreen> {
              const Icon(Icons.check_rounded, size: 15, color: DroidTheme.accent),
              const SizedBox(width: 4),
              Text(
@@ -490,7 +879,7 @@ index 85ccc87..85ef9b8 100644
                style: DroidTheme.label.copyWith(
                  color: DroidTheme.accent,
                  letterSpacing: 0.1,
-@@ -893,7 +912,7 @@ class _AppCatalogScreenState extends State<AppCatalogScreen> {
+@@ -893,7 +929,7 @@ class _AppCatalogScreenState extends State<AppCatalogScreen> {
        );
      }
      return _capsule(
@@ -499,7 +888,7 @@ index 85ccc87..85ef9b8 100644
        color: DroidTheme.primary,
        filled: prominent,
        onTap: busy
-@@ -981,7 +1000,7 @@ class _PackageItem {
+@@ -981,7 +1017,7 @@ class _PackageItem {
      this.description = '',
      this.version = '',
      this.currentVersion = '',
@@ -508,7 +897,7 @@ index 85ccc87..85ef9b8 100644
      this.installed = false,
      this.gui = false,
      this.removable = true,
-@@ -992,7 +1011,7 @@ class _PackageItem {
+@@ -992,7 +1028,7 @@ class _PackageItem {
      description: map['description']?.toString() ?? '',
      version: map['version']?.toString() ?? '',
      currentVersion: map['currentVersion']?.toString() ?? '',
@@ -517,6 +906,274 @@ index 85ccc87..85ef9b8 100644
      installed: map['installed'] == true,
      gui: map['gui'] == true,
      removable: map['removable'] != false,
+diff --git a/app/lib/screens/apps/debian_packages_screen.dart b/app/lib/screens/apps/debian_packages_screen.dart
+new file mode 100644
+index 0000000..ecbc932
+--- /dev/null
++++ b/app/lib/screens/apps/debian_packages_screen.dart
+@@ -0,0 +1,262 @@
++import 'dart:async';
++
++import 'package:flutter/material.dart';
++import 'package:flutter/services.dart';
++
++/// Search, install and remove packages from the Debian repositories.
++class DebianPackagesScreen extends StatefulWidget {
++  const DebianPackagesScreen({super.key});
++
++  @override
++  State<DebianPackagesScreen> createState() => _DebianPackagesScreenState();
++}
++
++class _DebianPackagesScreenState extends State<DebianPackagesScreen> {
++  static const _channel = MethodChannel('droiddesk/debian');
++
++  Timer? _debounce;
++  Timer? _poll;
++  List<Map<String, dynamic>> _results = [];
++  String _query = '';
++  bool _searching = false;
++  bool _running = false;
++  double _progress = 0;
++  String _status = '';
++  String? _error;
++
++  @override
++  void initState() {
++    super.initState();
++    // An operation started earlier may still be running.
++    _refreshState();
++  }
++
++  @override
++  void dispose() {
++    _debounce?.cancel();
++    _poll?.cancel();
++    super.dispose();
++  }
++
++  void _onChanged(String value) {
++    _query = value;
++    _debounce?.cancel();
++    _debounce = Timer(const Duration(milliseconds: 600), _search);
++  }
++
++  Future<void> _search() async {
++    final query = _query;
++    if (!mounted) return;
++    setState(() => _searching = true);
++    try {
++      final raw = await _channel.invokeListMethod<dynamic>('search', {
++        'query': query,
++      });
++      if (!mounted || query != _query) return;
++      setState(() {
++        _results = (raw ?? [])
++            .map((e) => Map<String, dynamic>.from(e as Map))
++            .toList();
++        _searching = false;
++        _error = null;
++      });
++    } on PlatformException catch (e) {
++      if (!mounted) return;
++      setState(() {
++        _searching = false;
++        _error = e.message;
++      });
++    }
++  }
++
++  Future<void> _start(String action, String name) async {
++    final started = await _channel.invokeMethod<bool>('start', {
++      'action': action,
++      'name': name,
++    });
++    if (!mounted || started != true) return;
++    setState(() {
++      _running = true;
++      _progress = 0;
++      _status = 'Подготовка...';
++      _error = null;
++    });
++    _startPolling();
++  }
++
++  void _startPolling() {
++    _poll?.cancel();
++    _poll = Timer.periodic(
++      const Duration(milliseconds: 700),
++      (_) => _refreshState(),
++    );
++  }
++
++  Future<void> _refreshState() async {
++    final state = await _channel.invokeMapMethod<String, dynamic>('state');
++    if (!mounted || state == null) return;
++    final running = state['running'] == true;
++    final finished = _running && !running;
++    setState(() {
++      _running = running;
++      _progress = (state['progress'] as num).toDouble().clamp(0.0, 1.0);
++      _status = state['status'] as String? ?? '';
++      if (finished || running) _error = state['error'] as String?;
++    });
++    if (running && !(_poll?.isActive ?? false)) _startPolling();
++    if (finished) {
++      _poll?.cancel();
++      final failure = _error;
++      await _search();
++      if (mounted && failure != null) setState(() => _error = failure);
++    }
++  }
++
++  Future<void> _confirmRemove(String name) async {
++    final ok = await showDialog<bool>(
++      context: context,
++      builder: (context) => AlertDialog(
++        title: Text('Удалить $name?'),
++        content: const Text('Вместе с ним удалятся пакеты, которые от него зависят.'),
++        actions: [
++          TextButton(
++            onPressed: () => Navigator.pop(context, false),
++            child: const Text('Отмена'),
++          ),
++          TextButton(
++            onPressed: () => Navigator.pop(context, true),
++            child: const Text('Удалить'),
++          ),
++        ],
++      ),
++    );
++    if (ok == true) await _start('remove', name);
++  }
++
++  Future<void> _installFromFile() async {
++    try {
++      final info = await _channel.invokeMapMethod<String, dynamic>('pickDeb');
++      if (!mounted || info == null) return;
++      setState(() => _error = null);
++      final ok = await showDialog<bool>(
++        context: context,
++        builder: (context) => AlertDialog(
++          title: Text('Установить ${info['name']}?'),
++          content: Text(
++            'Версия: ${info['version']}\n'
++            'Архитектура: ${info['arch']}\n'
++            '${info['description']}\n\n'
++            'Пакет получит доступ к файлам Debian и общим папкам. '
++            'Ставьте только из источников, которым доверяете.',
++          ),
++          actions: [
++            TextButton(
++              onPressed: () => Navigator.pop(context, false),
++              child: const Text('Отмена'),
++            ),
++            TextButton(
++              onPressed: () => Navigator.pop(context, true),
++              child: const Text('Установить'),
++            ),
++          ],
++        ),
++      );
++      if (ok == true && mounted) await _start('installFile', '');
++    } on PlatformException catch (e) {
++      if (mounted) setState(() => _error = e.message);
++    }
++  }
++
++  String _size(num kb) => kb <= 0
++      ? ''
++      : kb < 1024
++      ? '$kb КБ'
++      : '${(kb / 1024).toStringAsFixed(1)} МБ';
++
++  @override
++  Widget build(BuildContext context) {
++    return Scaffold(
++      appBar: AppBar(
++        title: const Text('Программы Debian'),
++        actions: [
++          IconButton(
++            tooltip: 'Обновить список',
++            icon: const Icon(Icons.refresh),
++            onPressed: _running ? null : () => _start('update', ''),
++          ),
++        ],
++      ),
++      body: Column(
++        children: [
++          Padding(
++            padding: const EdgeInsets.fromLTRB(16, 16, 16, 0),
++            child: SizedBox(
++              width: double.infinity,
++              child: OutlinedButton.icon(
++                icon: const Icon(Icons.folder_open),
++                label: const Text('Установить из файла .deb'),
++                onPressed: _running ? null : _installFromFile,
++              ),
++            ),
++          ),
++          Padding(
++            padding: const EdgeInsets.all(16),
++            child: TextField(
++              autocorrect: false,
++              decoration: const InputDecoration(
++                prefixIcon: Icon(Icons.search),
++                hintText: 'Название пакета, например gimp',
++              ),
++              onChanged: _onChanged,
++            ),
++          ),
++          if (_running)
++            Padding(
++              padding: const EdgeInsets.symmetric(horizontal: 16),
++              child: Column(
++                children: [
++                  Text('$_status ${(_progress * 100).round()}%'),
++                  const SizedBox(height: 8),
++                  LinearProgressIndicator(value: _progress),
++                ],
++              ),
++            ),
++          if (_error != null)
++            Padding(
++              padding: const EdgeInsets.all(16),
++              child: Text(
++                _error!,
++                style: TextStyle(color: Theme.of(context).colorScheme.error),
++              ),
++            ),
++          if (_searching) const LinearProgressIndicator(),
++          Expanded(
++            child: ListView.builder(
++              itemCount: _results.length,
++              itemBuilder: (context, index) {
++                final item = _results[index];
++                final name = item['name'] as String;
++                final installed = item['installed'] == true;
++                return ListTile(
++                  title: Text(name),
++                  subtitle: Text(
++                    '${item['description']}\n${_size(item['sizeKb'] as num)}',
++                  ),
++                  isThreeLine: true,
++                  trailing: TextButton(
++                    onPressed: _running
++                        ? null
++                        : () => installed
++                              ? _confirmRemove(name)
++                              : _start('install', name),
++                    child: Text(installed ? 'Удалить' : 'Установить'),
++                  ),
++                );
++              },
++            ),
++          ),
++        ],
++      ),
++    );
++  }
++}
 diff --git a/app/lib/screens/desktop_tools_screen.dart b/app/lib/screens/desktop_tools_screen.dart
 index 367c80d..67f7c59 100644
 --- a/app/lib/screens/desktop_tools_screen.dart
