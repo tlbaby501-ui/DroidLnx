@@ -153,7 +153,9 @@ class LinuxRuntime(private val context: Context) {
 
     private fun isMinimalDebianInstalled(): Boolean {
         val installed = debianRootfsMarkers().any(File::exists) &&
-            File(binDir, "start-debian").exists()
+            File(binDir, "start-debian").exists() &&
+            File(binDir, "proot-distro").exists() &&
+            File(binDir, "proot").exists()
         if (installed) {
             relocateProotExecutable()
             writeDebianLauncher()
@@ -186,7 +188,7 @@ class LinuxRuntime(private val context: Context) {
                 --env PROOT_TMP_DIR="${tmpDir.absolutePath}/proot" \
                 --env PROOT_LOADER="${File(prefixDir, "libexec/proot/loader").absolutePath}" \
                 --env PROOT_LOADER_32="${File(prefixDir, "libexec/proot/loader32").absolutePath}" -- \
-                env DISPLAY="${'$'}DISPLAY" TERM="${'$'}{TERM:-xterm-256color}" bash -l
+                /usr/bin/env DISPLAY="${'$'}DISPLAY" TERM="${'$'}{TERM:-xterm-256color}" /bin/bash -l
             """.trimIndent() + "\n",
         )
         launcher.setExecutable(true, false)
@@ -203,7 +205,7 @@ class LinuxRuntime(private val context: Context) {
                 --env PROOT_TMP_DIR="${tmpDir.absolutePath}/proot" \
                 --env PROOT_LOADER="${File(prefixDir, "libexec/proot/loader").absolutePath}" \
                 --env PROOT_LOADER_32="${File(prefixDir, "libexec/proot/loader32").absolutePath}" -- \
-                bash -s -- "${'$'}mode" <<'DROIDDESK_DEBIAN_APPS'
+                /bin/bash -s -- "${'$'}mode" <<'DROIDDESK_DEBIAN_APPS'
             mode="${'$'}1"
             case "${'$'}mode" in
                 --all)
@@ -1475,7 +1477,7 @@ class LinuxRuntime(private val context: Context) {
             onProgress?.invoke(0.92, "Installing OpenCode in Debian...")
             val script = "set -o pipefail; apt-get update && apt-get install -y curl ca-certificates" +
                 " && curl -fsSL https://opencode.ai/install | bash"
-            if (executeCommand("debian-run bash -c '$script'").startsWith("Error:")) {
+            if (executeCommand("debian-run /bin/bash -c '$script'").startsWith("Error:")) {
                 Log.w(TAG, "OpenCode installation failed")
             }
         }
@@ -1495,17 +1497,18 @@ class LinuxRuntime(private val context: Context) {
         val home = homeDir.absolutePath
         val tmp = tmpDir.absolutePath
         val d = "$"
+        writeDebianLauncher() // also refreshes the launcher left by an older build
 
         writeScript("debian-run", """
             export PROOT_TMP_DIR="$tmp/proot"
             mkdir -p "$tmp/proot" "$home/projects"
             exec "$prefix/bin/proot-distro" login debian \
                 --bind "$tmp:/tmp" --bind "$home/projects:/root/projects" -- \
-                env DISPLAY="$d{DISPLAY:-:0}" TERM="$d{TERM:-xterm-256color}" "$d@"
+                /usr/bin/env DISPLAY="$d{DISPLAY:-:0}" TERM="$d{TERM:-xterm-256color}" "$d@"
         """)
 
         writeScript("debian-opencode", """
-            exec "$prefix/bin/debian-run" bash -c 'cd /root/projects; /root/.opencode/bin/opencode; exec bash'
+            exec "$prefix/bin/debian-run" /bin/bash -c 'cd /root/projects; /root/.opencode/bin/opencode; exec bash'
         """)
 
         writeScript("debian-sync", """
