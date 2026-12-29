@@ -119,10 +119,10 @@ index b4c5365..093cfff 100644
              )
 diff --git a/app/android/app/src/main/kotlin/com/orailnoor/droiddesk/runtime/DebianPackages.kt b/app/android/app/src/main/kotlin/com/orailnoor/droiddesk/runtime/DebianPackages.kt
 new file mode 100644
-index 0000000..9eb6a33
+index 0000000..9155054
 --- /dev/null
 +++ b/app/android/app/src/main/kotlin/com/orailnoor/droiddesk/runtime/DebianPackages.kt
-@@ -0,0 +1,173 @@
+@@ -0,0 +1,182 @@
 +package com.orailnoor.droiddesk.runtime
 +
 +/** apt inside the Debian layer: search, install and remove, with pollable progress. */
@@ -163,6 +163,15 @@ index 0000000..9eb6a33
 +        val q = query.trim().lowercase()
 +        if (q.length < 2 || !Regex("^[a-z0-9+.-]+$").matches(q)) return emptyList()
 +        check(runtime.prepareDebian()) { "Сначала установите Debian" }
++        // A fresh Debian has no package lists, so every search would be empty.
++        val noLists = run(
++            runtime,
++            listOf("/bin/bash", "-c", "ls /var/lib/apt/lists/*Packages* >/dev/null 2>&1"),
++        ).first != 0
++        if (noLists && !running) {
++            val (code, output) = run(runtime, listOf("apt-get", "update"))
++            check(code == 0) { "Не удалось скачать список пакетов: ${output.takeLast(300)}" }
++        }
 +        // apt-cache treats the query as a regular expression.
 +        val pattern = q.replace(".", "\\.").replace("+", "\\+")
 +        val found = run(runtime, listOf("apt-cache", "search", "--names-only", pattern)).second
@@ -297,7 +306,7 @@ index 0000000..9eb6a33
 +    }
 +}
 diff --git a/app/android/app/src/main/kotlin/com/orailnoor/droiddesk/runtime/LinuxRuntime.kt b/app/android/app/src/main/kotlin/com/orailnoor/droiddesk/runtime/LinuxRuntime.kt
-index dd22d99..52dd0e4 100644
+index dd22d99..c20bfe2 100644
 --- a/app/android/app/src/main/kotlin/com/orailnoor/droiddesk/runtime/LinuxRuntime.kt
 +++ b/app/android/app/src/main/kotlin/com/orailnoor/droiddesk/runtime/LinuxRuntime.kt
 @@ -153,7 +153,9 @@ class LinuxRuntime(private val context: Context) {
@@ -373,17 +382,18 @@ index dd22d99..52dd0e4 100644
          env["ANDROID_DATA"] = System.getenv("ANDROID_DATA") ?: "/data"
          env["ANDROID_ROOT"] = System.getenv("ANDROID_ROOT") ?: "/system"
          env["EXTERNAL_STORAGE"] = System.getenv("EXTERNAL_STORAGE") ?: "/sdcard"
-@@ -1091,6 +1113,9 @@ class LinuxRuntime(private val context: Context) {
+@@ -1091,6 +1113,10 @@ class LinuxRuntime(private val context: Context) {
          env["COLORTERM"] = "truecolor"
          env["LANG"] = "en_US.UTF-8"
  
 +        // GLib has the com.termux path of this helper compiled in.
 +        env["GIO_LAUNCH_DESKTOP"] = "${prefixDir.absolutePath}/libexec/gio-launch-desktop"
++        env["GIO_MODULE_DIR"] = "${prefixDir.absolutePath}/lib/gio/modules"
 +
          env["DISPLAY"] = ":0"
          env["XDG_RUNTIME_DIR"] = tmpDir.absolutePath
  
-@@ -1259,7 +1284,8 @@ class LinuxRuntime(private val context: Context) {
+@@ -1259,7 +1285,8 @@ class LinuxRuntime(private val context: Context) {
          // pass succeeds and all requested packages are present.
          Log.i(TAG, "Running: $cmd")
          val boundedCommand = if (cmd.startsWith("dpkg --configure")) {
@@ -393,7 +403,7 @@ index dd22d99..52dd0e4 100644
          } else {
              cmd
          }
-@@ -1270,7 +1296,7 @@ class LinuxRuntime(private val context: Context) {
+@@ -1270,7 +1297,7 @@ class LinuxRuntime(private val context: Context) {
              installOutput
          } else {
              executeCommand(
@@ -402,7 +412,7 @@ index dd22d99..52dd0e4 100644
              )
          }
          if (configureOutput.startsWith("Error:")) {
-@@ -1344,7 +1370,7 @@ class LinuxRuntime(private val context: Context) {
+@@ -1344,7 +1371,7 @@ class LinuxRuntime(private val context: Context) {
              if (packageOperationCancelled) return false
              patchShebangs(force = true)
              val configureOutput = executeCommand(
@@ -411,7 +421,7 @@ index dd22d99..52dd0e4 100644
              )
              val installed = packages.all(::isDpkgPackageInstalled)
              return installed && !configureOutput.startsWith("Error:") &&
-@@ -1423,7 +1449,7 @@ class LinuxRuntime(private val context: Context) {
+@@ -1423,7 +1450,7 @@ class LinuxRuntime(private val context: Context) {
      private fun installMinimalDebian(
          onProgress: ((Double, String) -> Unit)? = null,
      ): Boolean {
@@ -420,7 +430,7 @@ index dd22d99..52dd0e4 100644
          if (!installOptionalPackages(listOf("proot", "proot-distro"), onProgress, 0.28)) {
              return false
          }
-@@ -1439,22 +1465,217 @@ class LinuxRuntime(private val context: Context) {
+@@ -1439,22 +1466,224 @@ class LinuxRuntime(private val context: Context) {
              // Remove an interrupted extraction so proot-distro can safely retry.
              File(prefixDir, "var/lib/proot-distro/containers/debian").deleteRecursively()
              File(prefixDir, "var/lib/proot-distro/installed-rootfs/debian").deleteRecursively()
@@ -478,9 +488,9 @@ index dd22d99..52dd0e4 100644
 +
 +        writeScript("debian-run", """
 +            export PROOT_TMP_DIR="$tmp/proot"
-+            mkdir -p "$tmp/proot" "$home/projects"
++            mkdir -p "$tmp/proot" "$home/projects" "$home/.themes"
 +            exec "$prefix/bin/proot-distro" login debian \
-+                --bind "$tmp:/tmp" --bind "$home/projects:/root/projects" -- \
++                --bind "$tmp:/tmp" --bind "$home/projects:/root/projects" --bind "$home/.themes:/root/.themes" -- \
 +                /usr/bin/env DISPLAY="$d{DISPLAY:-:0}" TERM="$d{TERM:-xterm-256color}" "$d@"
 +        """)
 +
@@ -499,6 +509,8 @@ index dd22d99..52dd0e4 100644
 +                    [ -f "${d}f" ] || continue
 +                    grep -q '^NoDisplay=true' "${d}f" && continue
 +                    name="debian-${d}{f##*/}"
++                    new=""
++                    [ -f "${d}{out}/${d}{name}" ] || new=1
 +                    seen="${d}seen${d}name "
 +                    icon=${d}(sed -n 's/^Icon=//p' "${d}f" | head -n1)
 +                    path=${d}(find "${d}root/usr/share/pixmaps" "${d}root/usr/share/icons/hicolor" \
@@ -512,9 +524,14 @@ index dd22d99..52dd0e4 100644
 +                        { print }
 +                    ' "${d}f" > "${d}out/.${d}name.tmp"
 +                    mv "${d}out/.${d}name.tmp" "${d}out/${d}name"
++                    if [ -n "${d}{new}" ] && ! grep -q '^Categories=.*Settings' "${d}{f}"; then
++                        mkdir -p "$home/Desktop"
++                        cp "${d}{out}/${d}{name}" "$home/Desktop/${d}{name}"
++                        chmod +x "$home/Desktop/${d}{name}"
++                    fi
 +                done
 +                for f in "${d}out"/debian-*.desktop; do
-+                    [[ "${d}seen" == *" ${d}{f##*/} "* ]] || rm -f "${d}f"
++                    [[ "${d}seen" == *" ${d}{f##*/} "* ]] || rm -f "${d}f" "$home/Desktop/${d}{f##*/}"
 +                done
 +                if [ -x "${d}root/root/.opencode/bin/opencode" ]; then
 +                    printf '%s\n' '[Desktop Entry]' 'Type=Application' 'Name=OpenCode' \
@@ -642,10 +659,188 @@ index dd22d99..52dd0e4 100644
      fun installDesktopEnvironmentNative(
          desktopEnv: String = "xfce4",
          onProgress: ((Double, String) -> Unit)? = null,
-@@ -1537,6 +1758,49 @@ class LinuxRuntime(private val context: Context) {
+@@ -1537,6 +1766,227 @@ class LinuxRuntime(private val context: Context) {
          return true
      }
  
++    /** Desktop icons, a searchable menu with "Add to desktop", and trusted shortcuts. */
++    private fun applyDesktopShortcuts() {
++        val d = "$"
++        val script = File(homeDir, ".config/droiddesk/desktop.sh").apply { parentFile?.mkdirs() }
++        val pid = File(homeDir, ".config/droiddesk/desktop.pid").absolutePath
++        val prefix = prefixDir.absolutePath
++        val body = """
++            [ -f "$pid" ] && kill "$d(cat "$pid")" 2>/dev/null
++            echo $d$d >"$pid"
++            mkdir -p "$d{HOME}/Desktop"
++            sleep 4
++            xfconf-query -c xfce4-desktop -p /desktop-icons/style -n -t int -s 2
++            if [ "$d(xfconf-query -c xfce4-panel -p /plugins/plugin-20)" = applicationsmenu ]; then
++                xfconf-query -c xfce4-panel -p /plugins/plugin-20 -s whiskermenu
++                xfce4-panel -r
++            fi
++            # XFCE asks before starting a shortcut it has not marked as trusted.
++            [ -x "$prefix/libexec/gvfsd-metadata" ] && "$prefix/libexec/gvfsd-metadata" &
++            while sleep 10; do
++                for f in "$d{HOME}"/Desktop/*.desktop; do
++                    [ -f "$d{f}" ] || continue
++                    [ -x "$d{f}" ] || chmod +x "$d{f}"
++                    sum=$d(sha256sum "$d{f}" | cut -d' ' -f1)
++                    now=$d(gio info -a metadata::xfce-exe-checksum "$d{f}" 2>/dev/null)
++                    case "$d{now}" in
++                        *"$d{sum}"*) ;;
++                        *) gio set -t string "$d{f}" metadata::xfce-exe-checksum "$d{sum}" ;;
++                    esac
++                done
++            done
++        """.trimIndent()
++        script.writeText("exec >\"${tmpDir.absolutePath}/desktop.log\" 2>&1\n" + body + "\n")
++        val autostart = File(homeDir, ".config/autostart/droiddesk-desktop.desktop")
++        autostart.parentFile?.mkdirs()
++        autostart.writeText(
++            "[Desktop Entry]\nType=Application\nName=Desktop shortcuts\n" +
++                "Exec=${File(binDir, "sh").absolutePath} ${script.absolutePath}\n",
++        )
++    }
++
++    /** WhiteSur window theme, buttons on the left and a rounded translucent panel. */
++    private fun applyMacStyle() {
++        val enabled = context.getSharedPreferences("droiddesk_ui", Context.MODE_PRIVATE)
++            .getInt("mac", 0) == 1
++        val autostart = File(homeDir, ".config/autostart/droiddesk-mac.desktop")
++        if (!enabled && !autostart.exists()) return
++
++        val start = "/* droiddesk-mac start */"
++        val end = "/* droiddesk-mac end */"
++        val css = File(homeDir, ".config/gtk-3.0/gtk.css").apply { parentFile?.mkdirs() }
++        val kept = (if (css.exists()) css.readText() else "")
++            .replace(Regex("(?s)" + Regex.escape(start) + ".*?" + Regex.escape(end) + "\n?"), "")
++        val panel = """
++            $start
++            .xfce4-panel.background {
++              background-color: rgba(245, 245, 247, 0.72);
++              border-radius: 20px;
++              border: 1px solid rgba(255, 255, 255, 0.6);
++              color: #1d1d1f;
++            }
++            $end
++        """.trimIndent() + "\n"
++        css.writeText(if (enabled) kept + panel else kept)
++
++        val d = "$"
++        val script = File(homeDir, ".config/droiddesk/mac.sh").apply { parentFile?.mkdirs() }
++        val saved = File(homeDir, ".config/droiddesk/mac-previous").absolutePath
++        val apply = """
++            themes="$d{HOME}/.themes"
++            find_theme() {
++                for t in "$d{themes}"/WhiteSur-[Ll]ight; do [ -d "$d{t}" ] && basename "$d{t}" && return; done
++            }
++            name=$d(find_theme)
++            if [ -z "$d{name}" ]; then
++                command -v curl >/dev/null 2>&1 || pkg install -y curl
++                work=$d(mktemp -d) && mkdir -p "$d{themes}"
++                curl -fL "https://github.com/vinceliuice/WhiteSur-gtk-theme/archive/refs/tags/2026-09-10.tar.gz" \
++                    -o "$d{work}/src.tar.gz" || exit 1
++                tar -xzf "$d{work}/src.tar.gz" -C "$d{work}" || exit 1
++                pack=$d(find "$d{work}" -path '*/release/*' -name 'WhiteSur-[Ll]ight.tar.xz' | head -n1)
++                [ -n "$d{pack}" ] || { echo "theme archive not found"; exit 1; }
++                tar -xJf "$d{pack}" -C "$d{themes}" || exit 1
++                rm -rf "$d{work}"
++                name=$d(find_theme)
++            fi
++            [ -n "$d{name}" ] || exit 1
++            if [ ! -f "$saved" ]; then
++                {
++                    xfconf-query -c xsettings -p /Net/ThemeName
++                    xfconf-query -c xfwm4 -p /general/theme
++                    xfconf-query -c xfwm4 -p /general/button_layout
++                } >"$saved" 2>/dev/null
++            fi
++            xfconf-query -c xsettings -p /Net/ThemeName -n -t string -s "$d{name}"
++            xfconf-query -c xfwm4 -p /general/theme -n -t string -s "$d{name}"
++            xfconf-query -c xfwm4 -p /general/button_layout -n -t string -s "CHM|"
++            xfconf-query -c xfce4-panel -p /panels/panel-2/background-style -s 0
++        """.trimIndent()
++        val restore = """
++            [ -f "$saved" ] || exit 0
++            { read -r gtk; read -r wm; read -r buttons; } <"$saved"
++            [ -n "$d{gtk}" ] && xfconf-query -c xsettings -p /Net/ThemeName -s "$d{gtk}"
++            [ -n "$d{wm}" ] && xfconf-query -c xfwm4 -p /general/theme -s "$d{wm}"
++            [ -n "$d{buttons}" ] && xfconf-query -c xfwm4 -p /general/button_layout -s "$d{buttons}"
++            xfconf-query -c xfce4-panel -p /panels/panel-2/background-style -s 1
++            rm -f "$saved"
++        """.trimIndent()
++        script.writeText(
++            "exec >\"${tmpDir.absolutePath}/mac-style.log\" 2>&1\nsleep 3\n" +
++                (if (enabled) apply else restore) + "\n",
++        )
++        autostart.parentFile?.mkdirs()
++        autostart.writeText(
++            "[Desktop Entry]\nType=Application\nName=Window style\n" +
++                "Exec=${File(binDir, "sh").absolutePath} ${script.absolutePath}\n",
++        )
++    }
++
++    /**
++     * Rounded corners come from picom, which replaces the compositor built into xfwm4.
++     * The autostart script runs on every desktop start, so turning the option off
++     * restores the built-in compositor.
++     */
++    private fun applyRoundedWindows() {
++        val enabled = context.getSharedPreferences("droiddesk_ui", Context.MODE_PRIVATE)
++            .getInt("rounded", 0) == 1
++        val autostart = File(homeDir, ".config/autostart/droiddesk-rounded.desktop")
++        // Nothing to undo for people who never turned it on.
++        if (!enabled && !autostart.exists()) return
++
++        val config = File(homeDir, ".config/droiddesk/picom.conf").apply { parentFile?.mkdirs() }
++        config.writeText(
++            """
++            backend = "xrender";
++            vsync = false;
++            corner-radius = 14;
++            rounded-corners-exclude = [ "window_type = 'desktop'" ];
++            shadow = true;
++            shadow-radius = 14;
++            shadow-opacity = 0.35;
++            shadow-offset-x = -14;
++            shadow-offset-y = -10;
++            shadow-exclude = [ "window_type = 'desktop'", "window_type = 'dock'" ];
++            fading = false;
++            """.trimIndent() + "\n",
++        )
++        val script = File(homeDir, ".config/droiddesk/rounded.sh")
++        script.writeText(
++            if (enabled) {
++                """
++                pkill -x picom 2>/dev/null
++                # The package may still be installing in the background.
++                for i in $(seq 60); do command -v picom >/dev/null 2>&1 && break; sleep 5; done
++                command -v picom >/dev/null 2>&1 || exit 0
++                xfconf-query -c xfwm4 -p /general/use_compositing -n -t bool -s false
++                sleep 2
++                picom --config "${config.absolutePath}" >"${tmpDir.absolutePath}/picom.log" 2>&1 ||
++                    xfconf-query -c xfwm4 -p /general/use_compositing -n -t bool -s true
++                """.trimIndent() + "\n"
++            } else {
++                """
++                pkill -x picom 2>/dev/null
++                xfconf-query -c xfwm4 -p /general/use_compositing -n -t bool -s true
++                """.trimIndent() + "\n"
++            },
++        )
++        autostart.parentFile?.mkdirs()
++        autostart.writeText(
++            "[Desktop Entry]\nType=Application\nName=Rounded windows\n" +
++                "Exec=${File(binDir, "sh").absolutePath} ${script.absolutePath}\n",
++        )
++        if (enabled && !File(binDir, "picom").exists()) {
++            Thread {
++                if (!installOptionalPackages(listOf("picom"))) Log.w(TAG, "picom installation failed")
++            }.start()
++        }
++    }
++
 +    /** Sizes XFCE like standard Android; rewritten only when the screen settings change. */
 +    private fun applyAndroidSizing() {
 +        val ui = context.getSharedPreferences("droiddesk_ui", Context.MODE_PRIVATE)
@@ -692,7 +887,7 @@ index dd22d99..52dd0e4 100644
      fun installOptionalApp(
          appId: String,
          onProgress: ((Double, String) -> Unit)? = null,
-@@ -1748,7 +2012,7 @@ class LinuxRuntime(private val context: Context) {
+@@ -1748,7 +2198,7 @@ class LinuxRuntime(private val context: Context) {
          if (packageOperationCancelled) return cancelled(onProgress)
          onProgress(0.88, "Finishing up...")
          patchShebangs(force = true)
@@ -701,7 +896,7 @@ index dd22d99..52dd0e4 100644
          refreshDesktopMenus()
          val remaining = getUpgradablePackages(refresh = false).size
          val ok = !output.startsWith("Error:") && remaining < packages.size
-@@ -1948,6 +2212,8 @@ class LinuxRuntime(private val context: Context) {
+@@ -1948,6 +2398,8 @@ class LinuxRuntime(private val context: Context) {
          patchElfRunpaths(prefixDir)
          compileSocketHook()
          patchEmbeddedXfcePaths()
@@ -710,15 +905,18 @@ index dd22d99..52dd0e4 100644
  
          // Packages whose maintainer scripts failed on older releases stay half-configured and
          // block every later apt install (and with it the Adreno driver). Finish them once
-@@ -1992,6 +2258,7 @@ class LinuxRuntime(private val context: Context) {
+@@ -1992,6 +2444,10 @@ class LinuxRuntime(private val context: Context) {
                      ".local/share/backgrounds/droiddesk-ubuntu-touch.jpg",
                  ),
              )
 +            applyAndroidSizing()
++            applyRoundedWindows()
++            applyMacStyle()
++            applyDesktopShortcuts()
              AndroidAppBridge.syncLaunchers(
                  context = context,
                  homeDir = homeDir,
-@@ -2191,6 +2458,8 @@ class LinuxRuntime(private val context: Context) {
+@@ -2191,6 +2647,8 @@ class LinuxRuntime(private val context: Context) {
  
      fun stopSession() {
          Log.i(TAG, "Stopping Linux session...")
@@ -908,10 +1106,10 @@ index 85ccc87..bdddf55 100644
      removable: map['removable'] != false,
 diff --git a/app/lib/screens/apps/debian_packages_screen.dart b/app/lib/screens/apps/debian_packages_screen.dart
 new file mode 100644
-index 0000000..ecbc932
+index 0000000..c560003
 --- /dev/null
 +++ b/app/lib/screens/apps/debian_packages_screen.dart
-@@ -0,0 +1,262 @@
+@@ -0,0 +1,277 @@
 +import 'dart:async';
 +
 +import 'package:flutter/material.dart';
@@ -1143,7 +1341,22 @@ index 0000000..ecbc932
 +                style: TextStyle(color: Theme.of(context).colorScheme.error),
 +              ),
 +            ),
-+          if (_searching) const LinearProgressIndicator(),
++          if (_searching) ...[
++            const LinearProgressIndicator(),
++            const Padding(
++              padding: EdgeInsets.all(16),
++              child: Text('Поиск... Первый раз может занять несколько минут.'),
++            ),
++          ] else if (_error == null &&
++              _query.trim().length >= 2 &&
++              _results.isEmpty)
++            const Padding(
++              padding: EdgeInsets.all(16),
++              child: Text(
++                'Ничего не найдено. Вводите название пакета латиницей '
++                'или обновите список кнопкой справа вверху.',
++              ),
++            ),
 +          Expanded(
 +            child: ListView.builder(
 +              itemCount: _results.length,
@@ -1870,10 +2083,10 @@ index 96115ef..4176a78 100644
                Expanded(
 diff --git a/app/lib/screens/ui_settings_screen.dart b/app/lib/screens/ui_settings_screen.dart
 new file mode 100644
-index 0000000..088dd7c
+index 0000000..0a27e53
 --- /dev/null
 +++ b/app/lib/screens/ui_settings_screen.dart
-@@ -0,0 +1,82 @@
+@@ -0,0 +1,100 @@
 +import 'package:flutter/material.dart';
 +import 'package:flutter/services.dart';
 +
@@ -1943,6 +2156,24 @@ index 0000000..088dd7c
 +          _slider('Панели, %', 'panel', 100, 70, 150),
 +          _slider('Отступы от краёв', 'margin', 8, 0, 32),
 +          _slider('Уменьшение разрешения, % (больше — крупнее)', 'resolution', 150, 100, 250),
++          SwitchListTile(
++            contentPadding: EdgeInsets.zero,
++            title: const Text('Скруглённые окна'),
++            subtitle: const Text(
++              'Скачает picom при первом запуске. Может замедлить рабочий стол.',
++            ),
++            value: (_values['rounded'] ?? 0) == 1,
++            onChanged: (v) => _set('rounded', v ? 1 : 0),
++          ),
++          SwitchListTile(
++            contentPadding: EdgeInsets.zero,
++            title: const Text('Стиль macOS'),
++            subtitle: const Text(
++              'Тема WhiteSur, кнопки окон слева и закруглённый док. Скачает тему из интернета.',
++            ),
++            value: (_values['mac'] ?? 0) == 1,
++            onChanged: (v) => _set('mac', v ? 1 : 0),
++          ),
 +          const Text('Чтобы применить, остановите и снова запустите рабочий стол.'),
 +          TextButton(
 +            onPressed: () async {
