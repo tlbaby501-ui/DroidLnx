@@ -1,8 +1,8 @@
 diff --git a/app/android/app/src/main/kotlin/com/orailnoor/droiddesk/MainActivity.kt b/app/android/app/src/main/kotlin/com/orailnoor/droiddesk/MainActivity.kt
-index 1259b87..4f8d7b8 100644
+index 1259b87..3f8c4f9 100644
 --- a/app/android/app/src/main/kotlin/com/orailnoor/droiddesk/MainActivity.kt
 +++ b/app/android/app/src/main/kotlin/com/orailnoor/droiddesk/MainActivity.kt
-@@ -273,8 +273,101 @@ class MainActivity : FlutterActivity() {
+@@ -273,8 +273,112 @@ class MainActivity : FlutterActivity() {
          }
      }
  
@@ -84,6 +84,17 @@ index 1259b87..4f8d7b8 100644
 +                    }
 +                    else -> result.notImplemented()
 +                }
++            }
++        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "droiddesk/keys")
++            .setMethodCallHandler { call, result ->
++                val keys = getSharedPreferences("droiddesk_keys", MODE_PRIVATE)
++                when (call.method) {
++                    "set" -> keys.edit()
++                        .putString(call.argument<String>("id")!!, call.argument<String>("value")!!)
++                        .apply()
++                    "reset" -> keys.edit().clear().apply()
++                }
++                result.success(com.orailnoor.droiddesk.runtime.DesktopTweaks.bindings(this))
 +            }
 +        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "droiddesk/ui")
 +            .setMethodCallHandler { call, result ->
@@ -305,8 +316,215 @@ index 0000000..9155054
 +        }
 +    }
 +}
+diff --git a/app/android/app/src/main/kotlin/com/orailnoor/droiddesk/runtime/DesktopTweaks.kt b/app/android/app/src/main/kotlin/com/orailnoor/droiddesk/runtime/DesktopTweaks.kt
+new file mode 100644
+index 0000000..2e5d16a
+--- /dev/null
++++ b/app/android/app/src/main/kotlin/com/orailnoor/droiddesk/runtime/DesktopTweaks.kt
+@@ -0,0 +1,201 @@
++package com.orailnoor.droiddesk.runtime
++
++import android.content.Context
++import java.io.File
++
++/** Per-start adjustments of the XFCE desktop, applied by one autostart script. */
++object DesktopTweaks {
++    /** action id to default GTK accelerator */
++    val defaults = linkedMapOf(
++        "terminal" to "<Primary><Alt>t",
++        "files" to "<Primary><Alt>e",
++        "menu" to "<Primary><Alt>a",
++        "close" to "<Primary><Alt>q",
++        "minimize" to "<Primary><Alt>m",
++        "maximize" to "<Primary><Alt>f",
++        "switch" to "<Primary><Alt>Tab",
++        "desktop" to "<Primary><Alt>d",
++        "copy" to "<Primary>c",
++        "paste" to "<Primary>v",
++        "term_copy" to "<Primary><Shift>c",
++        "term_paste" to "<Primary><Shift>v",
++    )
++    private val valid = Regex("^(<Primary>)?(<Alt>)?(<Shift>)?[A-Za-z0-9]+$")
++
++    fun bindings(context: Context): Map<String, String> {
++        val prefs = context.getSharedPreferences("droiddesk_keys", Context.MODE_PRIVATE)
++        return defaults.mapValues { (id, def) ->
++            prefs.getString(id, null)?.takeIf { valid.matches(it) } ?: def
++        }
++    }
++
++    fun cursorSize(context: Context): Int =
++        when (context.getSharedPreferences("droiddesk_ui", Context.MODE_PRIVATE).getInt("cursor", 0)) {
++            1 -> 64
++            2 -> 96
++            else -> 32
++        }
++
++    fun needsXdotool(context: Context): Boolean =
++        bindings(context).let { it["copy"] != defaults["copy"] || it["paste"] != defaults["paste"] }
++
++    fun apply(context: Context, home: File, prefix: File, tmp: File) {
++        removeOldStyle(home)
++        val dir = File(home, ".config/droiddesk").apply { mkdirs() }
++        val keys = bindings(context)
++        writeTerminalKeys(home, keys)
++
++        val large = context.getSharedPreferences("droiddesk_ui", Context.MODE_PRIVATE)
++            .getInt("title", 0) == 1
++        val binds = StringBuilder()
++        fun bind(kind: String, id: String, value: String) {
++            binds.append("bind '/$kind/custom/${keys.getValue(id)}' '$value'\n")
++        }
++        bind("commands", "terminal", "xfce4-terminal")
++        bind("commands", "files", "thunar")
++        bind("commands", "menu", "xfce4-popup-applicationsmenu")
++        bind("xfwm4", "close", "close_window_key")
++        bind("xfwm4", "minimize", "hide_window_key")
++        bind("xfwm4", "maximize", "maximize_window_key")
++        bind("xfwm4", "switch", "cycle_windows_key")
++        bind("xfwm4", "desktop", "show_desktop_key")
++        // Programs already know the default copy and paste keys; only translate new ones.
++        listOf("copy" to "ctrl+c", "paste" to "ctrl+v").forEach { (id, send) ->
++            if (keys[id] != defaults[id]) bind("commands", id, "xdotool key --clearmodifiers $send")
++        }
++
++        val script = File(dir, "desktop.sh")
++        script.writeText(
++            """
++            exec >"${tmp.absolutePath}/desktop.log" 2>&1
++            cd "§HOME/.config/droiddesk" || exit 1
++            [ -f desktop.pid ] && kill "§(cat desktop.pid)" 2>/dev/null
++            echo §§ >desktop.pid
++            mkdir -p "§HOME/Desktop"
++            sleep 4
++            x() { xfconf-query "§@"; }
++
++            # Remove what the rounded corners and macOS options left behind.
++            pkill -x picom 2>/dev/null
++            x -c xfwm4 -p /general/use_compositing -n -t bool -s true
++            if [ -f mac-previous ]; then
++                { read -r gtk; read -r wm; read -r buttons; } <mac-previous
++                [ -n "§gtk" ] && x -c xsettings -p /Net/ThemeName -s "§gtk"
++                [ -n "§buttons" ] && x -c xfwm4 -p /general/button_layout -s "§buttons"
++                x -c xfce4-panel -p /panels/panel-2/background-style -s 1
++                rm -f mac-previous
++            fi
++
++            x -c xfwm4 -p /general/theme -n -t string -s ${if (large) "Default-xhdpi" else "Default-hdpi"}
++            x -c xfce4-desktop -p /desktop-icons/style -n -t int -s 2
++            x -c xsettings -p /Gtk/CursorThemeName -n -t string -s Adwaita
++            x -c xsettings -p /Gtk/CursorThemeSize -n -t int -s ${cursorSize(context)}
++
++            restart=""
++            if [ "§(x -c xfce4-panel -p /plugins/plugin-20)" = whiskermenu ]; then
++                x -c xfce4-panel -p /plugins/plugin-20 -s applicationsmenu; restart=1
++            fi
++            # Only the dock stays: the top bar held nothing but the window list.
++            if x -c xfce4-panel -p /panels | grep -qx 1; then
++                x -c xfce4-panel -p /panels -a -t int -s 2; restart=1
++            fi
++            ids=§(x -c xfce4-panel -p /panels/panel-2/plugin-ids | grep -x '[0-9]*')
++            has=""
++            for i in §ids; do [ "§(x -c xfce4-panel -p /plugins/plugin-§i)" = tasklist ] && has=1; done
++            if [ -z "§has" ] && [ -n "§ids" ]; then
++                x -c xfce4-panel -p /plugins/plugin-25 -n -t string -s tasklist
++                x -c xfce4-panel -p /plugins/plugin-25/show-only-minimized -n -t bool -s true
++                x -c xfce4-panel -p /plugins/plugin-25/show-labels -n -t bool -s false
++                args=""
++                for i in §ids 25; do args="§args -t int -s §i"; done
++                x -c xfce4-panel -p /panels/panel-2/plugin-ids -a §args; restart=1
++            fi
++            [ -n "§restart" ] && xfce4-panel -r
++
++            # Keyboard shortcuts: drop the ones set last time, then set the current ones.
++            if [ -f keys-applied ]; then
++                while IFS= read -r p; do x -c xfce4-keyboard-shortcuts -p "§p" -r; done <keys-applied
++            fi
++            : >keys-applied
++            bind() {
++                x -c xfce4-keyboard-shortcuts -p "§1" -n -t string -s "§2" && echo "§1" >>keys-applied
++            }
++            __BINDS__
++
++            [ -x "${prefix.absolutePath}/libexec/gvfsd-metadata" ] && "${prefix.absolutePath}/libexec/gvfsd-metadata" &
++            last=""
++            while sleep 15; do
++                now=§(ls -l "§HOME/Desktop")
++                [ "§now" = "§last" ] && continue
++                for f in "§HOME"/Desktop/*.desktop; do
++                    [ -f "§f" ] || continue
++                    chmod +x "§f"
++                    sum=§(sha256sum "§f" | cut -d' ' -f1)
++                    gio set -t string "§f" metadata::xfce-exe-checksum "§sum"
++                done
++                last=§(ls -l "§HOME/Desktop")
++            done
++            """.trimIndent().replace('§', '$').replace("__BINDS__", binds.toString().trim()) + "\n",
++        )
++
++        val sh = File(prefix, "bin/sh").absolutePath
++        val autostart = File(home, ".config/autostart").apply { mkdirs() }
++        File(autostart, "droiddesk-desktop.desktop").writeText(
++            "[Desktop Entry]\nType=Application\nName=Desktop setup\nExec=$sh ${script.absolutePath}\n",
++        )
++        writeAddToDesktop(home, sh, prefix)
++    }
++
++    private fun removeOldStyle(home: File) {
++        listOf("droiddesk-rounded.desktop", "droiddesk-mac.desktop")
++            .forEach { File(home, ".config/autostart/$it").delete() }
++        listOf("rounded.sh", "mac.sh", "picom.conf")
++            .forEach { File(home, ".config/droiddesk/$it").delete() }
++        val css = File(home, ".config/gtk-3.0/gtk.css")
++        if (css.exists()) {
++            val block = Regex("(?s)/\\* droiddesk-mac start \\*/.*?/\\* droiddesk-mac end \\*/\\n?")
++            css.writeText(css.readText().replace(block, ""))
++        }
++    }
++
++    private fun writeTerminalKeys(home: File, keys: Map<String, String>) {
++        val file = File(home, ".config/xfce4/terminal/accels.scm").apply { parentFile?.mkdirs() }
++        val kept = (if (file.exists()) file.readLines() else emptyList())
++            .filterNot { "terminal-window/copy\"" in it || "terminal-window/paste\"" in it }
++        val ours = listOf("copy" to "term_copy", "paste" to "term_paste").map { (action, id) ->
++            "(gtk_accel_path \"<Actions>/terminal-window/$action\" \"${keys.getValue(id)}\")"
++        }
++        file.writeText((kept + ours).joinToString("\n") + "\n")
++    }
++
++    /** A checklist of programs: ticked ones get a desktop shortcut. */
++    private fun writeAddToDesktop(home: File, sh: String, prefix: File) {
++        val script = File(home, ".config/droiddesk/add-to-desktop.sh")
++        script.writeText(
++            """
++            list() {
++                find "§HOME/.local/share/applications" "${prefix.absolutePath}/share/applications" -name '*.desktop' |
++                while IFS= read -r f; do
++                    grep -q '^NoDisplay=true' "§f" && continue
++                    name=§(sed -n 's/^Name\[ru\]=//p' "§f" | head -n1)
++                    [ -n "§name" ] || name=§(sed -n 's/^Name=//p' "§f" | head -n1)
++                    printf '%s\t%s\n' "§name" "§f"
++                done | sort -f
++            }
++            chosen=§(list | while IFS="§(printf '\t')" read -r name f; do printf 'FALSE\n%s\n%s\n' "§f" "§name"; done |
++                zenity --list --checklist --title="Добавить на рабочий стол" --width=500 --height=600 \
++                    --column="" --column=file --column="Программа" --hide-column=2 --print-column=2 --separator='
++            ')
++            printf '%s\n' "§chosen" | while IFS= read -r f; do
++                [ -f "§f" ] || continue
++                cp "§f" "§HOME/Desktop/" && chmod +x "§HOME/Desktop/§(basename "§f")"
++            done
++            """.trimIndent().replace('§', '$') + "\n",
++        )
++        File(home, ".local/share/applications").mkdirs()
++        File(home, ".local/share/applications/droiddesk-add.desktop").writeText(
++            "[Desktop Entry]\nType=Application\nName=Добавить на рабочий стол\nIcon=list-add\n" +
++                "Exec=$sh ${script.absolutePath}\nTerminal=false\n",
++        )
++    }
++}
 diff --git a/app/android/app/src/main/kotlin/com/orailnoor/droiddesk/runtime/LinuxRuntime.kt b/app/android/app/src/main/kotlin/com/orailnoor/droiddesk/runtime/LinuxRuntime.kt
-index dd22d99..c20bfe2 100644
+index dd22d99..542a199 100644
 --- a/app/android/app/src/main/kotlin/com/orailnoor/droiddesk/runtime/LinuxRuntime.kt
 +++ b/app/android/app/src/main/kotlin/com/orailnoor/droiddesk/runtime/LinuxRuntime.kt
 @@ -153,7 +153,9 @@ class LinuxRuntime(private val context: Context) {
@@ -382,7 +600,7 @@ index dd22d99..c20bfe2 100644
          env["ANDROID_DATA"] = System.getenv("ANDROID_DATA") ?: "/data"
          env["ANDROID_ROOT"] = System.getenv("ANDROID_ROOT") ?: "/system"
          env["EXTERNAL_STORAGE"] = System.getenv("EXTERNAL_STORAGE") ?: "/sdcard"
-@@ -1091,6 +1113,10 @@ class LinuxRuntime(private val context: Context) {
+@@ -1091,6 +1113,15 @@ class LinuxRuntime(private val context: Context) {
          env["COLORTERM"] = "truecolor"
          env["LANG"] = "en_US.UTF-8"
  
@@ -390,10 +608,15 @@ index dd22d99..c20bfe2 100644
 +        env["GIO_LAUNCH_DESKTOP"] = "${prefixDir.absolutePath}/libexec/gio-launch-desktop"
 +        env["GIO_MODULE_DIR"] = "${prefixDir.absolutePath}/lib/gio/modules"
 +
++        // libXcursor also searches under com.termux unless told otherwise.
++        env["XCURSOR_PATH"] = "${prefixDir.absolutePath}/share/icons"
++        env["XCURSOR_THEME"] = "Adwaita"
++        env["XCURSOR_SIZE"] = DesktopTweaks.cursorSize(context).toString()
++
          env["DISPLAY"] = ":0"
          env["XDG_RUNTIME_DIR"] = tmpDir.absolutePath
  
-@@ -1259,7 +1285,8 @@ class LinuxRuntime(private val context: Context) {
+@@ -1259,7 +1290,8 @@ class LinuxRuntime(private val context: Context) {
          // pass succeeds and all requested packages are present.
          Log.i(TAG, "Running: $cmd")
          val boundedCommand = if (cmd.startsWith("dpkg --configure")) {
@@ -403,7 +626,7 @@ index dd22d99..c20bfe2 100644
          } else {
              cmd
          }
-@@ -1270,7 +1297,7 @@ class LinuxRuntime(private val context: Context) {
+@@ -1270,7 +1302,7 @@ class LinuxRuntime(private val context: Context) {
              installOutput
          } else {
              executeCommand(
@@ -412,7 +635,7 @@ index dd22d99..c20bfe2 100644
              )
          }
          if (configureOutput.startsWith("Error:")) {
-@@ -1344,7 +1371,7 @@ class LinuxRuntime(private val context: Context) {
+@@ -1344,7 +1376,7 @@ class LinuxRuntime(private val context: Context) {
              if (packageOperationCancelled) return false
              patchShebangs(force = true)
              val configureOutput = executeCommand(
@@ -421,7 +644,7 @@ index dd22d99..c20bfe2 100644
              )
              val installed = packages.all(::isDpkgPackageInstalled)
              return installed && !configureOutput.startsWith("Error:") &&
-@@ -1423,7 +1450,7 @@ class LinuxRuntime(private val context: Context) {
+@@ -1423,7 +1455,7 @@ class LinuxRuntime(private val context: Context) {
      private fun installMinimalDebian(
          onProgress: ((Double, String) -> Unit)? = null,
      ): Boolean {
@@ -430,7 +653,7 @@ index dd22d99..c20bfe2 100644
          if (!installOptionalPackages(listOf("proot", "proot-distro"), onProgress, 0.28)) {
              return false
          }
-@@ -1439,22 +1466,224 @@ class LinuxRuntime(private val context: Context) {
+@@ -1439,22 +1471,230 @@ class LinuxRuntime(private val context: Context) {
              // Remove an interrupted extraction so proot-distro can safely retry.
              File(prefixDir, "var/lib/proot-distro/containers/debian").deleteRecursively()
              File(prefixDir, "var/lib/proot-distro/installed-rootfs/debian").deleteRecursively()
@@ -541,7 +764,12 @@ index dd22d99..c20bfe2 100644
 +                fi
 +            }
 +            sync_once
-+            while [ "${d}1" = "--watch" ]; do sleep 30; sync_once; done
++            last=""
++            while [ "${d}1" = "--watch" ]; do
++                sleep 60
++                now=$d(stat -c %Y "${d}root/var/lib/dpkg/status" 2>/dev/null)
++                [ "${d}now" = "${d}last" ] || { sync_once; last="${d}now"; }
++            done
 +        """)
 +    }
 +
@@ -563,6 +791,7 @@ index dd22d99..c20bfe2 100644
 +            "xfce4-terminal-emulator.desktop",
 +            "xfce4-file-manager.desktop",
 +            "xfce4-web-browser.desktop",
++            "droiddesk-add.desktop",
 +        )
 +        val rootItems = roots.joinToString("") { "<Filename>$it</Filename>" }
 +        menu.parentFile?.mkdirs()
@@ -659,188 +888,10 @@ index dd22d99..c20bfe2 100644
      fun installDesktopEnvironmentNative(
          desktopEnv: String = "xfce4",
          onProgress: ((Double, String) -> Unit)? = null,
-@@ -1537,6 +1766,227 @@ class LinuxRuntime(private val context: Context) {
+@@ -1537,6 +1777,49 @@ class LinuxRuntime(private val context: Context) {
          return true
      }
  
-+    /** Desktop icons, a searchable menu with "Add to desktop", and trusted shortcuts. */
-+    private fun applyDesktopShortcuts() {
-+        val d = "$"
-+        val script = File(homeDir, ".config/droiddesk/desktop.sh").apply { parentFile?.mkdirs() }
-+        val pid = File(homeDir, ".config/droiddesk/desktop.pid").absolutePath
-+        val prefix = prefixDir.absolutePath
-+        val body = """
-+            [ -f "$pid" ] && kill "$d(cat "$pid")" 2>/dev/null
-+            echo $d$d >"$pid"
-+            mkdir -p "$d{HOME}/Desktop"
-+            sleep 4
-+            xfconf-query -c xfce4-desktop -p /desktop-icons/style -n -t int -s 2
-+            if [ "$d(xfconf-query -c xfce4-panel -p /plugins/plugin-20)" = applicationsmenu ]; then
-+                xfconf-query -c xfce4-panel -p /plugins/plugin-20 -s whiskermenu
-+                xfce4-panel -r
-+            fi
-+            # XFCE asks before starting a shortcut it has not marked as trusted.
-+            [ -x "$prefix/libexec/gvfsd-metadata" ] && "$prefix/libexec/gvfsd-metadata" &
-+            while sleep 10; do
-+                for f in "$d{HOME}"/Desktop/*.desktop; do
-+                    [ -f "$d{f}" ] || continue
-+                    [ -x "$d{f}" ] || chmod +x "$d{f}"
-+                    sum=$d(sha256sum "$d{f}" | cut -d' ' -f1)
-+                    now=$d(gio info -a metadata::xfce-exe-checksum "$d{f}" 2>/dev/null)
-+                    case "$d{now}" in
-+                        *"$d{sum}"*) ;;
-+                        *) gio set -t string "$d{f}" metadata::xfce-exe-checksum "$d{sum}" ;;
-+                    esac
-+                done
-+            done
-+        """.trimIndent()
-+        script.writeText("exec >\"${tmpDir.absolutePath}/desktop.log\" 2>&1\n" + body + "\n")
-+        val autostart = File(homeDir, ".config/autostart/droiddesk-desktop.desktop")
-+        autostart.parentFile?.mkdirs()
-+        autostart.writeText(
-+            "[Desktop Entry]\nType=Application\nName=Desktop shortcuts\n" +
-+                "Exec=${File(binDir, "sh").absolutePath} ${script.absolutePath}\n",
-+        )
-+    }
-+
-+    /** WhiteSur window theme, buttons on the left and a rounded translucent panel. */
-+    private fun applyMacStyle() {
-+        val enabled = context.getSharedPreferences("droiddesk_ui", Context.MODE_PRIVATE)
-+            .getInt("mac", 0) == 1
-+        val autostart = File(homeDir, ".config/autostart/droiddesk-mac.desktop")
-+        if (!enabled && !autostart.exists()) return
-+
-+        val start = "/* droiddesk-mac start */"
-+        val end = "/* droiddesk-mac end */"
-+        val css = File(homeDir, ".config/gtk-3.0/gtk.css").apply { parentFile?.mkdirs() }
-+        val kept = (if (css.exists()) css.readText() else "")
-+            .replace(Regex("(?s)" + Regex.escape(start) + ".*?" + Regex.escape(end) + "\n?"), "")
-+        val panel = """
-+            $start
-+            .xfce4-panel.background {
-+              background-color: rgba(245, 245, 247, 0.72);
-+              border-radius: 20px;
-+              border: 1px solid rgba(255, 255, 255, 0.6);
-+              color: #1d1d1f;
-+            }
-+            $end
-+        """.trimIndent() + "\n"
-+        css.writeText(if (enabled) kept + panel else kept)
-+
-+        val d = "$"
-+        val script = File(homeDir, ".config/droiddesk/mac.sh").apply { parentFile?.mkdirs() }
-+        val saved = File(homeDir, ".config/droiddesk/mac-previous").absolutePath
-+        val apply = """
-+            themes="$d{HOME}/.themes"
-+            find_theme() {
-+                for t in "$d{themes}"/WhiteSur-[Ll]ight; do [ -d "$d{t}" ] && basename "$d{t}" && return; done
-+            }
-+            name=$d(find_theme)
-+            if [ -z "$d{name}" ]; then
-+                command -v curl >/dev/null 2>&1 || pkg install -y curl
-+                work=$d(mktemp -d) && mkdir -p "$d{themes}"
-+                curl -fL "https://github.com/vinceliuice/WhiteSur-gtk-theme/archive/refs/tags/2026-09-10.tar.gz" \
-+                    -o "$d{work}/src.tar.gz" || exit 1
-+                tar -xzf "$d{work}/src.tar.gz" -C "$d{work}" || exit 1
-+                pack=$d(find "$d{work}" -path '*/release/*' -name 'WhiteSur-[Ll]ight.tar.xz' | head -n1)
-+                [ -n "$d{pack}" ] || { echo "theme archive not found"; exit 1; }
-+                tar -xJf "$d{pack}" -C "$d{themes}" || exit 1
-+                rm -rf "$d{work}"
-+                name=$d(find_theme)
-+            fi
-+            [ -n "$d{name}" ] || exit 1
-+            if [ ! -f "$saved" ]; then
-+                {
-+                    xfconf-query -c xsettings -p /Net/ThemeName
-+                    xfconf-query -c xfwm4 -p /general/theme
-+                    xfconf-query -c xfwm4 -p /general/button_layout
-+                } >"$saved" 2>/dev/null
-+            fi
-+            xfconf-query -c xsettings -p /Net/ThemeName -n -t string -s "$d{name}"
-+            xfconf-query -c xfwm4 -p /general/theme -n -t string -s "$d{name}"
-+            xfconf-query -c xfwm4 -p /general/button_layout -n -t string -s "CHM|"
-+            xfconf-query -c xfce4-panel -p /panels/panel-2/background-style -s 0
-+        """.trimIndent()
-+        val restore = """
-+            [ -f "$saved" ] || exit 0
-+            { read -r gtk; read -r wm; read -r buttons; } <"$saved"
-+            [ -n "$d{gtk}" ] && xfconf-query -c xsettings -p /Net/ThemeName -s "$d{gtk}"
-+            [ -n "$d{wm}" ] && xfconf-query -c xfwm4 -p /general/theme -s "$d{wm}"
-+            [ -n "$d{buttons}" ] && xfconf-query -c xfwm4 -p /general/button_layout -s "$d{buttons}"
-+            xfconf-query -c xfce4-panel -p /panels/panel-2/background-style -s 1
-+            rm -f "$saved"
-+        """.trimIndent()
-+        script.writeText(
-+            "exec >\"${tmpDir.absolutePath}/mac-style.log\" 2>&1\nsleep 3\n" +
-+                (if (enabled) apply else restore) + "\n",
-+        )
-+        autostart.parentFile?.mkdirs()
-+        autostart.writeText(
-+            "[Desktop Entry]\nType=Application\nName=Window style\n" +
-+                "Exec=${File(binDir, "sh").absolutePath} ${script.absolutePath}\n",
-+        )
-+    }
-+
-+    /**
-+     * Rounded corners come from picom, which replaces the compositor built into xfwm4.
-+     * The autostart script runs on every desktop start, so turning the option off
-+     * restores the built-in compositor.
-+     */
-+    private fun applyRoundedWindows() {
-+        val enabled = context.getSharedPreferences("droiddesk_ui", Context.MODE_PRIVATE)
-+            .getInt("rounded", 0) == 1
-+        val autostart = File(homeDir, ".config/autostart/droiddesk-rounded.desktop")
-+        // Nothing to undo for people who never turned it on.
-+        if (!enabled && !autostart.exists()) return
-+
-+        val config = File(homeDir, ".config/droiddesk/picom.conf").apply { parentFile?.mkdirs() }
-+        config.writeText(
-+            """
-+            backend = "xrender";
-+            vsync = false;
-+            corner-radius = 14;
-+            rounded-corners-exclude = [ "window_type = 'desktop'" ];
-+            shadow = true;
-+            shadow-radius = 14;
-+            shadow-opacity = 0.35;
-+            shadow-offset-x = -14;
-+            shadow-offset-y = -10;
-+            shadow-exclude = [ "window_type = 'desktop'", "window_type = 'dock'" ];
-+            fading = false;
-+            """.trimIndent() + "\n",
-+        )
-+        val script = File(homeDir, ".config/droiddesk/rounded.sh")
-+        script.writeText(
-+            if (enabled) {
-+                """
-+                pkill -x picom 2>/dev/null
-+                # The package may still be installing in the background.
-+                for i in $(seq 60); do command -v picom >/dev/null 2>&1 && break; sleep 5; done
-+                command -v picom >/dev/null 2>&1 || exit 0
-+                xfconf-query -c xfwm4 -p /general/use_compositing -n -t bool -s false
-+                sleep 2
-+                picom --config "${config.absolutePath}" >"${tmpDir.absolutePath}/picom.log" 2>&1 ||
-+                    xfconf-query -c xfwm4 -p /general/use_compositing -n -t bool -s true
-+                """.trimIndent() + "\n"
-+            } else {
-+                """
-+                pkill -x picom 2>/dev/null
-+                xfconf-query -c xfwm4 -p /general/use_compositing -n -t bool -s true
-+                """.trimIndent() + "\n"
-+            },
-+        )
-+        autostart.parentFile?.mkdirs()
-+        autostart.writeText(
-+            "[Desktop Entry]\nType=Application\nName=Rounded windows\n" +
-+                "Exec=${File(binDir, "sh").absolutePath} ${script.absolutePath}\n",
-+        )
-+        if (enabled && !File(binDir, "picom").exists()) {
-+            Thread {
-+                if (!installOptionalPackages(listOf("picom"))) Log.w(TAG, "picom installation failed")
-+            }.start()
-+        }
-+    }
-+
 +    /** Sizes XFCE like standard Android; rewritten only when the screen settings change. */
 +    private fun applyAndroidSizing() {
 +        val ui = context.getSharedPreferences("droiddesk_ui", Context.MODE_PRIVATE)
@@ -887,7 +938,7 @@ index dd22d99..c20bfe2 100644
      fun installOptionalApp(
          appId: String,
          onProgress: ((Double, String) -> Unit)? = null,
-@@ -1748,7 +2198,7 @@ class LinuxRuntime(private val context: Context) {
+@@ -1748,7 +2031,7 @@ class LinuxRuntime(private val context: Context) {
          if (packageOperationCancelled) return cancelled(onProgress)
          onProgress(0.88, "Finishing up...")
          patchShebangs(force = true)
@@ -896,7 +947,7 @@ index dd22d99..c20bfe2 100644
          refreshDesktopMenus()
          val remaining = getUpgradablePackages(refresh = false).size
          val ok = !output.startsWith("Error:") && remaining < packages.size
-@@ -1948,6 +2398,8 @@ class LinuxRuntime(private val context: Context) {
+@@ -1948,6 +2231,8 @@ class LinuxRuntime(private val context: Context) {
          patchElfRunpaths(prefixDir)
          compileSocketHook()
          patchEmbeddedXfcePaths()
@@ -905,18 +956,19 @@ index dd22d99..c20bfe2 100644
  
          // Packages whose maintainer scripts failed on older releases stay half-configured and
          // block every later apt install (and with it the Adreno driver). Finish them once
-@@ -1992,6 +2444,10 @@ class LinuxRuntime(private val context: Context) {
+@@ -1992,6 +2277,11 @@ class LinuxRuntime(private val context: Context) {
                      ".local/share/backgrounds/droiddesk-ubuntu-touch.jpg",
                  ),
              )
 +            applyAndroidSizing()
-+            applyRoundedWindows()
-+            applyMacStyle()
-+            applyDesktopShortcuts()
++            DesktopTweaks.apply(context, homeDir, prefixDir, tmpDir)
++            if (DesktopTweaks.needsXdotool(context) && !File(binDir, "xdotool").exists()) {
++                Thread { installOptionalPackages(listOf("xdotool")) }.start()
++            }
              AndroidAppBridge.syncLaunchers(
                  context = context,
                  homeDir = homeDir,
-@@ -2191,6 +2647,8 @@ class LinuxRuntime(private val context: Context) {
+@@ -2191,6 +2481,8 @@ class LinuxRuntime(private val context: Context) {
  
      fun stopSession() {
          Log.i(TAG, "Stopping Linux session...")
@@ -1827,6 +1879,162 @@ index c411e25..a3ac507 100644
                  hintStyle: DroidTheme.mono.copyWith(fontSize: 13, color: _muted),
                ),
              ),
+diff --git a/app/lib/screens/hotkeys_screen.dart b/app/lib/screens/hotkeys_screen.dart
+new file mode 100644
+index 0000000..5cdba8e
+--- /dev/null
++++ b/app/lib/screens/hotkeys_screen.dart
+@@ -0,0 +1,150 @@
++import 'package:flutter/material.dart';
++import 'package:flutter/services.dart';
++
++/// Keyboard shortcuts used inside the Linux desktop.
++class HotkeysScreen extends StatefulWidget {
++  const HotkeysScreen({super.key});
++
++  @override
++  State<HotkeysScreen> createState() => _HotkeysScreenState();
++}
++
++class _HotkeysScreenState extends State<HotkeysScreen> {
++  static const _channel = MethodChannel('droiddesk/keys');
++  static const _titles = {
++    'terminal': 'Терминал',
++    'files': 'Проводник',
++    'menu': 'Меню приложений',
++    'close': 'Закрыть окно',
++    'minimize': 'Свернуть',
++    'maximize': 'Развернуть',
++    'switch': 'Переключить окно',
++    'desktop': 'Рабочий стол',
++    'copy': 'Копировать (программы)',
++    'paste': 'Вставить (программы)',
++    'term_copy': 'Копировать (терминал)',
++    'term_paste': 'Вставить (терминал)',
++  };
++  static final _keys = [
++    ...'abcdefghijklmnopqrstuvwxyz0123456789'.split(''),
++    'Tab',
++    for (var i = 1; i <= 12; i++) 'F$i',
++  ];
++
++  Map<String, String> _values = {};
++
++  @override
++  void initState() {
++    super.initState();
++    _load('get');
++  }
++
++  Future<void> _load(String method, [Map<String, String>? args]) async {
++    final map = await _channel.invokeMapMethod<String, String>(method, args);
++    if (mounted && map != null) setState(() => _values = map);
++  }
++
++  String _label(String value) => value
++      .replaceAll('<Primary>', 'Ctrl+')
++      .replaceAll('<Alt>', 'Alt+')
++      .replaceAll('<Shift>', 'Shift+');
++
++  Future<void> _edit(String id) async {
++    final current = _values[id] ?? '';
++    var ctrl = current.contains('<Primary>');
++    var alt = current.contains('<Alt>');
++    var shift = current.contains('<Shift>');
++    var key = current.replaceAll(RegExp('<[^>]+>'), '');
++    if (!_keys.contains(key)) key = 'a';
++    final value = await showDialog<String>(
++      context: context,
++      builder: (context) => StatefulBuilder(
++        builder: (context, update) {
++          final result =
++              '${ctrl ? '<Primary>' : ''}${alt ? '<Alt>' : ''}'
++              '${shift ? '<Shift>' : ''}$key';
++          final taken = _values.entries
++              .where((e) => e.key != id && e.value == result)
++              .map((e) => _titles[e.key])
++              .join(', ');
++          final risky = !ctrl && (!alt || key == 'Tab');
++          return AlertDialog(
++            title: Text(_titles[id] ?? id),
++            content: SingleChildScrollView(
++              child: Column(
++                mainAxisSize: MainAxisSize.min,
++                children: [
++                  CheckboxListTile(
++                    title: const Text('Ctrl'),
++                    value: ctrl,
++                    onChanged: (v) => update(() => ctrl = v ?? false),
++                  ),
++                  CheckboxListTile(
++                    title: const Text('Alt'),
++                    value: alt,
++                    onChanged: (v) => update(() => alt = v ?? false),
++                  ),
++                  CheckboxListTile(
++                    title: const Text('Shift'),
++                    value: shift,
++                    onChanged: (v) => update(() => shift = v ?? false),
++                  ),
++                  DropdownButton<String>(
++                    value: key,
++                    isExpanded: true,
++                    items: [
++                      for (final k in _keys)
++                        DropdownMenuItem(value: k, child: Text(k)),
++                    ],
++                    onChanged: (v) => update(() => key = v ?? key),
++                  ),
++                  if (taken.isNotEmpty) Text('Уже занято: $taken'),
++                  if (risky)
++                    const Text('Такое сочетание может мешать Android или набору текста.'),
++                ],
++              ),
++            ),
++            actions: [
++              TextButton(
++                onPressed: () => Navigator.pop(context),
++                child: const Text('Отмена'),
++              ),
++              TextButton(
++                onPressed: taken.isEmpty
++                    ? () => Navigator.pop(context, result)
++                    : null,
++                child: const Text('Сохранить'),
++              ),
++            ],
++          );
++        },
++      ),
++    );
++    if (value != null) await _load('set', {'id': id, 'value': value});
++  }
++
++  @override
++  Widget build(BuildContext context) {
++    return Scaffold(
++      appBar: AppBar(title: const Text('Горячие клавиши')),
++      body: ListView(
++        children: [
++          for (final id in _titles.keys)
++            ListTile(
++              title: Text(_titles[id]!),
++              trailing: Text(_label(_values[id] ?? '')),
++              onTap: () => _edit(id),
++            ),
++          const Padding(
++            padding: EdgeInsets.all(16),
++            child: Text('Чтобы применить, перезапустите рабочий стол.'),
++          ),
++          TextButton(
++            onPressed: () => _load('reset'),
++            child: const Text('Вернуть стандартные'),
++          ),
++        ],
++      ),
++    );
++  }
++}
 diff --git a/app/lib/screens/setup/de_install_screen.dart b/app/lib/screens/setup/de_install_screen.dart
 index 892a2b4..71bd99d 100644
 --- a/app/lib/screens/setup/de_install_screen.dart
@@ -2083,10 +2291,11 @@ index 96115ef..4176a78 100644
                Expanded(
 diff --git a/app/lib/screens/ui_settings_screen.dart b/app/lib/screens/ui_settings_screen.dart
 new file mode 100644
-index 0000000..0a27e53
+index 0000000..dc1a80a
 --- /dev/null
 +++ b/app/lib/screens/ui_settings_screen.dart
-@@ -0,0 +1,100 @@
+@@ -0,0 +1,116 @@
++import 'package:droiddesk/screens/hotkeys_screen.dart';
 +import 'package:flutter/material.dart';
 +import 'package:flutter/services.dart';
 +
@@ -2156,23 +2365,38 @@ index 0000000..0a27e53
 +          _slider('Панели, %', 'panel', 100, 70, 150),
 +          _slider('Отступы от краёв', 'margin', 8, 0, 32),
 +          _slider('Уменьшение разрешения, % (больше — крупнее)', 'resolution', 150, 100, 250),
-+          SwitchListTile(
++          ListTile(
 +            contentPadding: EdgeInsets.zero,
-+            title: const Text('Скруглённые окна'),
-+            subtitle: const Text(
-+              'Скачает picom при первом запуске. Может замедлить рабочий стол.',
++            title: const Text('Заголовок окон'),
++            trailing: DropdownButton<int>(
++              value: _values['title'] ?? 0,
++              items: const [
++                DropdownMenuItem(value: 0, child: Text('Обычный')),
++                DropdownMenuItem(value: 1, child: Text('Крупный')),
++              ],
++              onChanged: (v) => _set('title', v ?? 0),
 +            ),
-+            value: (_values['rounded'] ?? 0) == 1,
-+            onChanged: (v) => _set('rounded', v ? 1 : 0),
 +          ),
-+          SwitchListTile(
++          ListTile(
 +            contentPadding: EdgeInsets.zero,
-+            title: const Text('Стиль macOS'),
-+            subtitle: const Text(
-+              'Тема WhiteSur, кнопки окон слева и закруглённый док. Скачает тему из интернета.',
++            title: const Text('Курсор'),
++            trailing: DropdownButton<int>(
++              value: _values['cursor'] ?? 0,
++              items: const [
++                DropdownMenuItem(value: 0, child: Text('Обычный')),
++                DropdownMenuItem(value: 1, child: Text('Крупный')),
++                DropdownMenuItem(value: 2, child: Text('Очень крупный')),
++              ],
++              onChanged: (v) => _set('cursor', v ?? 0),
 +            ),
-+            value: (_values['mac'] ?? 0) == 1,
-+            onChanged: (v) => _set('mac', v ? 1 : 0),
++          ),
++          ListTile(
++            contentPadding: EdgeInsets.zero,
++            title: const Text('Горячие клавиши'),
++            trailing: const Icon(Icons.chevron_right),
++            onTap: () => Navigator.of(context).push(
++              MaterialPageRoute<void>(builder: (_) => const HotkeysScreen()),
++            ),
 +          ),
 +          const Text('Чтобы применить, остановите и снова запустите рабочий стол.'),
 +          TextButton(
@@ -2265,7 +2489,7 @@ index 9037243..9e1863c 100644
              ),
            ],
 diff --git a/app/pubspec.yaml b/app/pubspec.yaml
-index 60f6e05..c74e660 100644
+index 60f6e05..bc259db 100644
 --- a/app/pubspec.yaml
 +++ b/app/pubspec.yaml
 @@ -1,7 +1,7 @@
@@ -2273,7 +2497,7 @@ index 60f6e05..c74e660 100644
  description: "DroidDesk - Full Linux Desktop on Android"
  publish_to: 'none'
 -version: 1.3.1+6
-+version: 0.0.1+1
++version: 0.0.2+2
  
  environment:
    sdk: ^3.10.3
